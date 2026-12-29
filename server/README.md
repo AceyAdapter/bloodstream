@@ -85,10 +85,12 @@ subscribers dropped on event queue overflow.
   Each client has a 2 MiB outgoing queue cap; overflow disconnects that reader.
   Masked ping, pong and close frames are supported; client data frames are rejected.
 
-For unfiltered live text feeds, the server builds one batch of WebSocket frames
-per input read and sends it to every subscriber with an empty queue. A partial
+For each input read, live subscribers with empty queues are grouped by decoded
+filters and compression mode. Matching runs once per group and frames are built
+once per wire format. A bitmap records which groups need each event. One
+reusable buffer assembles noncontiguous matches. After archive sync, a partial
 write copies only the unsent tail to that client's queue. Readers with pending
-data, filters, compression or replay keep their own ordered queues.
+data or replay keep their own ordered queues.
 
 ## Persistent v2 and compression
 
@@ -104,14 +106,71 @@ disk use and the index grow with the history. Replay uses bounded batches
 of 64 records per client, reads from disk, and rejoins live delivery when
 caught up. The five-second EOF drain also applies to replay clients.
 
+The archive writer assembles the 16-byte header, JSON and 32-byte checksum
+in one reusable buffer and calls `write_all` once per record. Subscribers
+receive only the JSON. The event loop blocks in `poll` until a descriptor
+is ready or the next handshake, write or drain deadline expires. Queued
+replay and stalled sockets request an immediate turn.
+
 With `--dictionary FILE`, v2 clients can request `zstdDictionary=ID`. The server
 compresses once per live event when needed, reusing the encoder's buffers.
 See [usage and protocol limits](../README.md).
 
-Tested on Linux with Node 24 and `ws`: thirteen integration tests cover both modes,
+## Upstream verification and recovery
+
+`bloodstream serve` owns the relay connection. Its child runs `fanout` and
+owns the archive and downstream sockets. A bounded pipe connects the two.
+When `--verify` is enabled, the reader keeps at most `--lookup-workers`
+frames in its lookup window and stops reading ahead at 4 MiB of raw frames
+plus one incoming message. A single message is limited to 4 MiB.
+
+The first six cold PLC lookups can run independently. Blood's HTTP reactor
+multiplexes the remaining requests and reuses connections. A slow response
+can delay later commits. The verifier consumes results in relay order, checks
+the document's DID and signing method, then checks the signed commit and
+record proofs. It buffers the converted JSON until verification succeeds.
+Account and identity controls end the window before any later lookups.
+
+`--key-cache DIR` stores validated public PLC documents. Files are bound to
+the DID and resolver, created with mode `0600`, and replaced by rename.
+The directory must belong to the current user and have mode `0700`; path
+components cannot be symlinks. A checksum detects accidental corruption.
+Trust the directory owner and use a separate directory for each instance.
+After a key rotation while offline, a stale entry may cause verification to
+stop until it expires. Removing the cache while stopped forces fresh lookups.
+
+`--reconnect` handles upstream disconnects and transport timeouts after
+the first connection. Already received frames drain before redial. Each
+retry requests the last accepted **relay** sequence, and the next sequence
+must be exactly one greater. An ordinary forward gap on an uninterrupted
+connection is allowed. The downstream `cursor` uses **local** archive
+sequences and is inclusive. A single upstream commit may produce multiple
+local sequences. Restarting the process loses the upstream cursor and
+verification heads.
+
+For local tests, `--local PORT` points both the relay and identity resolver
+at a trusted HTTP fixture on `127.0.0.1`. It disables upstream TLS and uses
+a separate, port-specific cache namespace. It is only intended for fixtures.
+
+## Test coverage
+
+Tested on Linux with Node 24 and `ws`: sixteen integration tests cover both modes,
 concurrent filtering, byte preservation and frame sizes through 1 MiB, invalid
 input and requests, ping/close, stalled handshakes, socket reuse and a paused
 reader alongside a healthy subscriber, safe archive creation, recovery after
 SIGKILL and incomplete writes, and decoding compressed
 frames with the independent `zstd` CLI. Also checked both `sieve events` pipelines
 with synthetic identity, delete and account frames. No public endpoint is needed.
+
+`make test` at the project root runs the verification and ordering checks
+with the default worker pool and with `BLOOD_THREADS=1`. The test delays a
+later identity response until the first verified event reaches a subscriber.
+An invalid frame must leave only the verified prefix in the archive and
+the key cache. A signed reconnect fixture drops the relay after two commits
+that produced three events. The next request must use relay cursor 2, the
+next local event must have sequence 4 and both keys must remain available.
+The fixture also checks rejection of an incorrect signed `prev` link after
+a reset. An [independent reader](archive-check.mjs) checks the archive
+header, lengths, sequences and checksums and compares each saved message
+with the bytes the subscriber received. These tests generate keys locally
+and need no external directory.

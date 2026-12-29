@@ -1,7 +1,12 @@
 namespace sieve
 
-// Keep curve and signature operations in the system's audited crypto library.
-// Blood handles the AT Protocol multikey and compact signature wire formats.
+// P-256 uses OpenSSL. For secp256k1, keep the parsed public key in the same
+// cache as the DID document and use Blood's libsecp256k1 bindings directly.
+enum SigningKey {
+    K256(secp256k1.PublicKey),
+    P256(Vec<u8>),
+}
+
 @derive(Copy)
 @repr(transparent)
 struct PublicKey { priv raw: u64 }
@@ -40,30 +45,79 @@ priv fn value(node: std.json.DocNode, name: str) -> str {
     child.as_str() ?? ""
 }
 
-fn signing_key(did: str, port: u64) -> Vec<u8> needs { http.Client } fails { cbor.Error } {
+// DocNode.get uses the last occurrence. Reject ambiguous identity fields,
+// including duplicates spelled using JSON escapes, before selecting a key.
+priv fn unique_fields(node: std.json.DocNode) -> bool {
+    if !node.is_object() { return false }
+    let seen = Set.new<str>()
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if !seen.insert(field.key_str()) { return false }
+    }
+    true
+}
+
+fn signing_key(ctx: secp256k1.Context, did: str, port: u64) -> SigningKey
+    needs { http.Client, secp256k1.Native } fails { cbor.Error } {
+    let bytes = fetch_document(did, port)?
+    parse_document(ctx, did, bytes.view_of())?
+}
+
+priv fn validate_did(did: str) fails { cbor.Error } {
+    if did.starts_with("did:web:") {
+        if did.len() > 261 || !valid_web_domain(did[8..]) { fail bad(10) }
+        return
+    }
     if !did.starts_with("did:plc:") || did.len() != 32 { fail bad(10) }
     for c in std.bytes.of_str(did).view_of()[8..] {
         if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') { fail bad(10) }
     }
-    let url = if port == 0 { "https://plc.directory/$did" } else { "http://127.0.0.1:$port/$did" }
-    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 5000 }).with_max_response_bytes(65536)
+}
+
+fn document_request(did: str, port: u64) -> http.ClientRequest fails { cbor.Error } {
+    let url = document_url(did, port)?
+    // Use the single-hop ClientFetch / Client.Reactor provider. In live mode
+    // it checks every resolved address before dialing those same literals.
+    http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 5000 }).with_max_response_bytes(65536)
+}
+
+fn fetch_document(did: str, port: u64) -> Vec<u8> needs { http.Client } fails { cbor.Error } {
+    let req = document_request(did, port)?
     let resp = http.Client.execute(req) ?? fail bad(11)
     if resp.status != 200 { fail bad(12) }
+    resp.body
+}
+
+fn parse_document(ctx: secp256k1.Context, did: str, bytes: [u8]) -> SigningKey
+    needs { secp256k1.Native } fails { cbor.Error } {
+    validate_did(did)?
+    if bytes.len() > 65536 { fail bad(13) }
     let doc = std.json.Doc.new()
-    doc.parse_bytes_into(resp.body.view_of()) ?? fail bad(13)
-    if value(doc.root(), "id") != did { fail bad(14) }
+    doc.parse_bytes_into(bytes) ?? fail bad(13)
+    if !unique_fields(doc.root()) || value(doc.root(), "id") != did { fail bad(14) }
     let .Some(methods) = doc.root().get("verificationMethod") else { fail bad(15) }
+    if !methods.is_array() { fail bad(15) }
     let found = ""
-    for i in 0..methods.len() {
-        let .Some(m) = methods.at(i) else { fail bad(16) }
+    let iter = methods.elems()
+    while iter.next(methods) is .Some(m) {
+        if !unique_fields(m) { fail bad(16) }
         let id = value(m, "id")
+        if id.is_empty() { fail bad(16) }
         if id == "${did}#atproto" || id == "#atproto" {
-            if !found.is_empty() || value(m, "controller") != did || value(m, "type") != "Multikey" { fail bad(17) }
+            if !found.is_empty() || value(m, "controller") != did || value(m, "type") != "Multikey"
+                || m.get("publicKeyJwk").is_some() || m.get("publicKeyBase58").is_some() { fail bad(17) }
             found = value(m, "publicKeyMultibase")
             if found.is_empty() { fail bad(18) }
         }
     }
-    multikey(found)?
+    let raw = multikey(found)?
+    if raw[0] == 0xe7 {
+        let key = secp256k1.PublicKey.decode_compressed(ctx, raw.view_of()[2..]) ?? fail bad(19)
+        return .K256(key)
+    }
+    // P-256 point import and curve validation happen together in signed_p256,
+    // where the OpenSSL Crypto service is available.
+    .P256(raw)
 }
 
 priv fn der_integer(mut buf: std.bytes.Bytes, v: [u8]) {
@@ -75,16 +129,25 @@ priv fn der_integer(mut buf: std.bytes.Bytes, v: [u8]) {
     buf.push_bytes(v[at..])
 }
 
-fn signed(key: [u8], message: [u8], sig: [u8]) -> bool needs { Crypto } {
-    if sig.len() != 64 || key.len() != 35 { return false }
-    let k256 = key[0] == 0xe7
-    let half = if k256 {
-        b"\x7f\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x5d\x57\x6e\x73\x57\xa4\x50\x1d\xdf\xe9\x2f\x46\x68\x1b\x20\xa0"
-    } else {
-        b"\x7f\xff\xff\xff\x80\x00\x00\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xde\x73\x7d\x56\xd3\x8b\xcf\x42\x79\xdc\xe5\x61\x7e\x31\x92\xa8"
+fn signed(ctx: secp256k1.Context, key: SigningKey, message: [u8], sig: [u8]) -> bool
+    needs { Crypto, secp256k1.Native } {
+    if sig.len() != 64 { return false }
+    match key {
+        .K256(public_key) => {
+            let signature = secp256k1.Signature.decode_compact(ctx, sig) ?? return false
+            let digest = secp256k1.Message.from_array(std.crypto.sha256(message))
+            // Strict low-S verification; never normalize a received signature.
+            ctx.verify(digest, signature, public_key) is std.crypto.SignatureCheck.Valid
+        },
+        .P256(raw) => signed_p256(raw.view_of(), message, sig)
     }
+}
+
+priv fn signed_p256(key: [u8], message: [u8], sig: [u8]) -> bool needs { Crypto } {
+    if key.len() != 35 || key[0] != 0x80 || key[1] != 0x24 { return false }
+    let half = b"\x7f\xff\xff\xff\x80\x00\x00\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xde\x73\x7d\x56\xd3\x8b\xcf\x42\x79\xdc\xe5\x61\x7e\x31\x92\xa8"
     if std.bytes.cmp(sig[32..], half) is .Greater { return false }
-    let .Some(ec) = Crypto.create(if k256 { 714 } else { 415 }) else { return false }
+    let .Some(ec) = Crypto.create(415) else { return false }
     defer Crypto.free(ec)
     if Crypto.import_point(ec, key[2..], 0) != 1 || Crypto.check(ec) != 1 { return false }
     let pair = std.bytes.Bytes.with_capacity(70)

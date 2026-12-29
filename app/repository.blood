@@ -5,13 +5,15 @@ namespace sieve
 struct Head {
     rev: str = ""
     root: Vec<u8> = []
-    key: Vec<u8> = []
+    commit: Vec<u8> = []
+    key: Option<SigningKey> = .None
     expires: u64 = 0
 }
 
 struct Verifier {
     heads: Map<str, Head> = Map.new()
     port: u64 = 0
+    cache: str = ""
 }
 
 priv fn link(d: cbor.Doc, id: cbor.NodeId, body: [u8], name: str) -> [u8] from { d, body } fails { cbor.Error } {
@@ -38,15 +40,15 @@ priv fn child_link(mut d: cbor.Decoder, bytes: [u8]) -> [u8] from { bytes } fail
 // Follow the search path in the signed MST, expanding byte-prefix-compressed
 // keys. An omitted subtree is not evidence of absence: its block must resolve.
 priv fn prove(car: [u8], root: [u8], path: [u8], expected: [u8]) fails { cbor.Error } {
-    let branch = Vec.new<u8>()
-    branch.push_bytes(root)
+    let branch = root
+    let prev = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
     for _ in 0..64 {
-        let node = record(car, branch.view_of())?
+        let node = record(car, branch)?
         let d = cbor.Decoder.new(node, cbor.Options.deterministic())?
         if d.map(node)? != .Some(2) || !std.bytes.eq(d.str_slice(node)?, b"e") { fail bad(30) }
         let .Some(n) = d.array(node)? else { fail bad(31) }
-        let prev = std.bytes.Bytes.new()
-        let key = std.bytes.Bytes.new()
+        prev.clear()
         let right: [u8] = []
         let found = false
         let use_left = true
@@ -83,13 +85,13 @@ priv fn prove(car: [u8], root: [u8], path: [u8], expected: [u8]) fails { cbor.Er
             if expected.is_empty() { return }
             fail bad(40)
         }
-        branch = next.to_vec()
+        branch = next
     }
     fail bad(41)
 }
 
-priv fn check_commit(commit: [u8], did: [u8], rev: [u8], key: [u8]) -> Vec<u8>
-    needs { Crypto } fails { cbor.Error } {
+priv fn check_commit(ctx: secp256k1.Context, commit: [u8], did: [u8], rev: [u8], key: SigningKey, previous: [u8]) -> Vec<u8>
+    needs { Crypto, secp256k1.Native } fails { cbor.Error } {
     let d = cbor.Decoder.new(commit, cbor.Options.deterministic())?
     if d.map(commit)? != .Some(6) || !std.bytes.eq(d.str_slice(commit)?, b"did") || !std.bytes.eq(d.str_slice(commit)?, did)
         || !std.bytes.eq(d.str_slice(commit)?, b"rev") || !std.bytes.eq(d.str_slice(commit)?, rev) { fail bad(42) }
@@ -100,36 +102,48 @@ priv fn check_commit(commit: [u8], did: [u8], rev: [u8], key: [u8]) -> Vec<u8>
     if !std.bytes.eq(d.str_slice(commit)?, b"data") { fail bad(44) }
     let data = cid_link(mut d, commit)?
     if !std.bytes.eq(d.str_slice(commit)?, b"prev") { fail bad(45) }
-    d.null(commit)?
+    // Some v3 writers still populate the signed, nullable previous commit
+    // link. It refers to the prior commit CID, not its MST data root.
+    let prev = child_link(mut d, commit)?
+    if !prev.is_empty() && !previous.is_empty() && !std.bytes.eq(prev, previous) { fail bad(45) }
     if !std.bytes.eq(d.str_slice(commit)?, b"version") || d.u64(commit)? != 3 { fail bad(46) }
     d.expect_end()?
     let unsigned = std.bytes.Bytes.new()
     unsigned.push_byte(0xa5)
     unsigned.push_bytes(commit[1..end])
     unsigned.push_bytes(commit[start..])
-    if !signed(key, unsigned.view_of(), sig) { fail bad(47) }
+    if !signed(ctx, key, unsigned.view_of(), sig) { fail bad(47) }
     let result: Vec<u8> = []
     result.push_bytes(data)
     result
 }
 
-fn Verifier.verify(mut v: Verifier, frame: [u8])
-    needs { http.Client, Crypto, std.sys.Clock } fails { cbor.Error } {
-    let d = cbor.Doc.new()
+fn Verifier.verify(mut v: Verifier, ctx: secp256k1.Context, frame: [u8], document: Option<KeyDocument>, mut d: cbor.Doc)
+    needs { http.Client, Crypto, std.sys.Clock, std.os.Libc, secp256k1.Native } fails { cbor.Error } {
+    // Reuse the converter's storage, parsing the frame again under the
+    // verifier's strict CBOR policy independently of any speculative hint.
     d.parse_into(frame, cbor.Options { allow_trailing: true, allow_indefinite: false })?
-    let kind = text_field(d, d.root(), frame, "t")?.to_vec()
+    let kind = text_field(d, d.root(), frame, "t")?
+    let control = std.bytes.eq(kind, b"#account") || std.bytes.eq(kind, b"#identity")
+    if !control && !std.bytes.eq(kind, b"#commit") { fail bad(49) }
     let body = frame[d.consumed_bytes()..]
     d.parse_into(body, cbor.Options.deterministic())?
     let id = d.root()
-    if std.bytes.eq(kind.view_of(), b"#account") || std.bytes.eq(kind.view_of(), b"#identity") {
+    if control {
         let did = std.bytes.to_str(text_field(d, id, body, "did")?) ?? fail bad(48)
+        let disk = !v.cache.is_empty() && did.starts_with("did:plc:") && did.len() == 32
+        if disk { cache_forget(v.cache, did, v.port) }
         if v.heads.lookup(did) is .Some(h) {
             h.expires = 0
             v.heads.insert(did, h)
+        } else if disk {
+            // Force a network refresh even if unlink failed, including for a
+            // control received before this process saw the first commit.
+            if v.heads.len() >= 1000000 { fail bad(53) }
+            v.heads.insert(did, Head {})
         }
         return
     }
-    if !std.bytes.eq(kind.view_of(), b"#commit") { fail bad(49) }
     let repo = text_field(d, id, body, "repo")?
     let did = std.bytes.to_str(repo) ?? fail bad(50)
     let rev = text_field(d, id, body, "rev")?
@@ -138,7 +152,7 @@ fn Verifier.verify(mut v: Verifier, frame: [u8])
     if !head.rev.is_empty() {
         if revision <= head.rev || !std.bytes.eq(link(d, id, body, "prevData")?, head.root.view_of())
             || !std.bytes.eq(text_field(d, id, body, "since")?, std.bytes.of_str(head.rev).view_of()) { fail bad(52) }
-    } else if v.heads.len() >= 1000000 { fail bad(53) }
+    } else if v.heads.len() >= 1000000 && !v.heads.contains(did) { fail bad(53) }
     let .Some(field) = d.get_text(id, body, "blocks") else { fail bad(54) }
     let .Some(car) = d.as_bytes(field, body) else { fail bad(55) }
     let at: u64 = 0
@@ -148,12 +162,22 @@ fn Verifier.verify(mut v: Verifier, frame: [u8])
     let root = cid_link(mut h, header)?
     if !std.bytes.eq(root, link(d, id, body, "commit")?) { fail bad(57) }
     let now = std.sys.Clock.now()
-    if now >= head.expires {
-        head.key = signing_key(did, v.port)?
+    let store = false
+    if document is .Some(doc) && doc.expires > now {
+        if doc.did != did { fail bad(50) }
+        head.key = .Some(parse_document(ctx, did, doc.bytes.view_of())?)
+        head.expires = doc.expires
+        store = !doc.disk && !v.cache.is_empty()
+    } else if now >= head.expires {
+        // A warm key or disk hit can expire while waiting behind an earlier
+        // frame. Never extend its lifetime just because it was queued.
+        head.key = .Some(signing_key(ctx, did, v.port)?)
         head.expires = now + 300000000000
     }
     // Converter.convert already checked every block CID in this same frame.
-    head.root = check_commit(record(car, root)?, repo, rev, head.key.view_of())?
+    let .Some(key) = head.key else { fail bad(19) }
+    head.root = check_commit(ctx, record(car, root)?, repo, rev, key, head.commit.view_of())?
+    head.commit = root.to_vec()
     let .Some(ops) = d.get_text(id, body, "ops") else { fail bad(58) }
     let iter = d.array_iter(ops)
     let paths = Set.new<str>()
@@ -165,6 +189,9 @@ fn Verifier.verify(mut v: Verifier, frame: [u8])
         } else {
             prove(car, head.root.view_of(), path, link(d, op, body, "cid")?)?
         }
+    }
+    if store && document is .Some(doc) {
+        cache_store_until(v.cache, did, v.port, doc.bytes.view_of(), doc.expires)
     }
     head.rev = revision
     v.heads.insert(did, head)

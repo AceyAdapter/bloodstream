@@ -1,0 +1,59 @@
+namespace sieve
+
+// A reconnect keeps the process, archive writer, subscriber sockets and
+// verification heads alive. The relay cursor is unrelated to the local JSON
+// sequence: a single commit may produce zero, one or many JSON lines.
+struct Resume {
+    enabled: bool = false
+    port: u64 = 0
+    last: u64 = 0
+    attempts: u64 = 0
+    doc: cbor.Doc = cbor.Doc.new()
+}
+
+fn relay_url(port: u64) -> str {
+    if port == 0 { "wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos" }
+    else { "ws://127.0.0.1:$port/xrpc/com.atproto.sync.subscribeRepos" }
+}
+
+fn relay_config(port: u64) -> http.WsDialConfig {
+    http.WsDialConfig { allow_insecure: port != 0, allow_private_ips: port != 0,
+        client: http.WsClientConfig { max_frame_bytes: 4194304 } }
+}
+
+// Never silently fall back to the live tip after losing the replay window.
+// Apply the strict gap check only to the first frame on a resumed connection.
+fn Resume.accept(mut r: Resume, data: [u8]) -> bool needs { std.sys.Stdio } {
+    if !r.enabled { return true }
+    let item = route(mut r.doc, data, b"", false) ?? return false
+    if item.seq <= r.last || (r.attempts > 0 && r.last > 0 && item.seq - r.last != 1) {
+        std.sys.Stdio.eprintln("bloodstream: unexpected relay sequence ${item.seq} after ${r.last}")
+        return false
+    }
+    r.last = item.seq
+    r.attempts = 0
+    true
+}
+
+fn Resume.redial(mut r: Resume, mut socket: http.WsConn) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup }
+    fails { http.WsConnError } {
+    if !r.enabled { return false }
+    let url = relay_url(r.port)
+    if r.last > 0 { url.push("?cursor=${r.last}") }
+    while r.attempts < 6 {
+        let ms: i64 = 250
+        for _ in 0..r.attempts { ms *= 2 }
+        r.attempts += 1
+        std.sys.Stdio.eprintln("bloodstream: reconnect ${r.attempts}/6 after relay sequence ${r.last}")
+        std.sys.Clock.sleep(std.time.millis(ms))
+        let next = try { http.WsConn.connect(url, [], .None, relay_config(r.port))? } catch {
+            http.WsConnError.Transport(_) => continue,
+            other => fail other
+        }
+        let old = std.mem.replace(mut socket, move next)
+        old.abort()
+        return true
+    }
+    false
+}

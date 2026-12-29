@@ -1,0 +1,42 @@
+namespace sieve
+
+// A document is speculative until its frame reaches the front of the queue.
+// Workers never hold verification state, write a cache file or publish data.
+struct KeyDocument {
+    did: str
+    bytes: Vec<u8>
+    expires: u64
+    disk: bool = false
+}
+
+// Pass the fixed-size PLC suffix by value: a fork may outlive the frame
+// buffer. The URL builder validates the reconstructed DID before any I/O.
+fn fetch_plc(a: u64, b: u64, c: u64, port: u64) -> KeyDocument
+    needs { http.Client, std.sys.Clock } fails { cbor.Error } {
+    let raw = std.bytes.Bytes.with_capacity(32)
+    raw.push_str("did:plc:")
+    raw.push_u64_be(a)
+    raw.push_u64_be(b)
+    raw.push_u64_be(c)
+    let did = std.bytes.to_str(raw.view_of()) ?? fail bad(50)
+    let expires = std.sys.Clock.now() + 300000000000
+    KeyDocument { did: did.clone(), bytes: fetch_document(did, port)?, expires }
+}
+
+// A hint only. Controls and undecodable frames stop read-ahead. Verification
+// independently parses the exact frame and checks the DID against the result.
+fn commit_hint(mut doc: cbor.Doc, data: [u8]) -> str fails { cbor.Error } {
+    if read_create(data) is .Some(item) {
+        return std.bytes.to_str(item.did.bytes(data)) ?? fail bad(50)
+    }
+    doc.parse_into(data, cbor.Options { allow_trailing: true, allow_indefinite: false })?
+    if !std.bytes.eq(text_field(doc, doc.root(), data, "t")?, b"#commit") { return "" }
+    let body = data[doc.consumed_bytes()..]
+    doc.parse_into(body, cbor.Options.deterministic())?
+    std.bytes.to_str(text_field(doc, doc.root(), body, "repo")?) ?? fail bad(50)
+}
+
+fn Verifier.cold(v: Verifier, did: str) -> bool needs { std.sys.Clock } {
+    let .Some(head) = v.heads.get_view(did) else { return true }
+    std.sys.Clock.now() >= head.expires
+}

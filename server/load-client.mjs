@@ -3,7 +3,7 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import WebSocket from 'ws'
 import { once } from 'node:events'
-const {url, count, cids, sent, latency, reference} = workerData
+const {url, count, cids, sent, latency, reference, keys} = workerData
 const rows = []
 if (reference) {
   const buf = Buffer.from(reference)
@@ -35,8 +35,12 @@ async function connect(index) {
       if (!sent[id] || !data.equals(rows[id])) throw Error(`wrong payload at ${id}`)
     } else {
       const p = JSON.parse(data).payload
-      id = Number(p.rkey.slice(2))
-      if (p.operation !== 'create' || !/^bs\d{8}$/.test(p.rkey) || seen[id] !== 0 ||
+      if (keys) id = keys.get(JSON.stringify([p.did,p.rev,p.operation,p.collection,p.rkey]))
+      else {
+        id = Number(p.rkey.slice(2))
+        if (p.operation !== 'create' || !/^bs\d{8}$/.test(p.rkey)) throw Error('unexpected simulator operation')
+      }
+      if (seen[id] !== 0 ||
           cids[id] !== p.cid || !(p.seq > prev) || !sent[id]) throw Error(`invalid event ${id} after ${received}`)
       seen[id] = 1
       prev = p.seq

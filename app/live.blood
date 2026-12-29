@@ -1,64 +1,209 @@
 namespace sieve
 
-// Use a second instance of the same executable to keep subscriber I/O and
-// durable writes off the relay reader's event loop. Pipe backpressure is bounded.
-priv fn stream_feed(mut socket: http.WsConn, mut child: std.sys.IoChild, legacy: bool, verify: bool, port: u64, limit: u64)
-    -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, Crypto, http.Client }
+priv struct PendingFrame {
+    bytes: Vec<u8>
+    document: Option<KeyDocument> = .None
+    lookup: str = ""
+    async_lookup: bool = false
+}
+
+// Read ahead on cold identities only, bounding both the number of lookups
+// and the raw bytes (plus one incoming frame). A control ends the window.
+priv const MAX_LOOKUPS: u64 = 64
+priv const WINDOW_BYTES: u64 = 4194304
+@derive(Copy)
+priv enum ConnectionEnd { Limit, Disconnected, Rejected }
+
+priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut state: Converter,
+    mut gate: Verifier, ctx: secp256k1.Context, verify: bool, workers: u64, limit: u64, mut count: u64, mut resume: Resume)
+    -> ConnectionEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc,
+        Crypto, secp256k1.Native, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, http.WsConnError } {
-    let state = Converter.new("", legacy)
-    let gate = Verifier { port }
-    let count: u64 = 0
-    while limit == 0 || count < limit {
-        let .Some(event) = socket.next_event(std.sys.Clock.now() + 30000000000)? else {
-            std.sys.Stdio.eprintln("bloodstream: relay idle timeout")
-            return 1
-        }
-        match event {
-            .Message(.Binary(bytes)) => {
-                state.out.clear()
-                count += 1
-                try {
-                    state.convert(bytes.view_of())?
-                    if verify { gate.verify(bytes.view_of())? }
-                } catch {
-                    cbor.Error { at, fault } => {
-                        std.sys.Stdio.eprintln("bloodstream: rejected frame $count, verification=$verify, $fault at $at")
-                        return 1
+    let port = gate.port
+    scope {
+        // Start sparse PLC lookups immediately. Under backlog the same HTTP
+        // reactor multiplexes the rest of the window in a single batch.
+        let jobs: Vec<std.tasks.Task<KeyDocument, cbor.Error>> = []
+        defer { for job in move jobs { job.cancel() } }
+        let frames = std.VecDeque.with_capacity<PendingFrame>(workers)
+        let requests: Vec<http.ClientRequest> = []
+        let pending = Set.new<str>()
+        let buffered: u64 = 0
+        let end: Option<ConnectionEnd> = .None
+        let error: Option<http.WsConnError> = .None
+        let barrier = false
+        while limit == 0 || count < limit {
+            let waiting = !frames.is_empty()
+            // A ready head can be verified now, even when later requests
+            // have been queued. A batch-only head still needs its HTTP pass.
+            let blocked = frames.front() is .Some(first) && !first.lookup.is_empty()
+                && (!first.async_lookup || !jobs[0].is_finished())
+            if end is .None && !barrier && (!waiting || blocked)
+                && frames.len() < workers && buffered < WINDOW_BYTES && (limit == 0 || count + frames.len() < limit) {
+                let deadline = std.sys.Clock.now() + if waiting { 1000000 } else { 30000000000 }
+                let event: Option<http.WsEvent> = try { socket.next_event(deadline)? } catch {
+                    reason => {
+                        if waiting && reason is http.WsConnError.Transport(http.FetchError.Timeout {}) {
+                            if requests.is_empty() { continue }
+                            barrier = true
+                            continue
+                        }
+                        error = .Some(reason)
+                        .None
                     }
                 }
-                if !state.out.is_empty() { child.write_all(state.out.view_of())? }
-            },
-            .Closed(_) | .Message(.Text(_)) => { return 1 },
-            _ => ()
+                match move event {
+                    .Some(.Message(.Binary(bytes))) => {
+                        buffered += bytes.len()
+                        let frame = PendingFrame { bytes: move bytes }
+                        let did = if verify { commit_hint(mut state.doc, frame.bytes.view_of()) ?? "" } else { "" }
+                        if !did.is_empty() && gate.cold(did) && pending.insert(did.clone()) {
+                            let hit: Option<CachedDocument> = if gate.cache.is_empty() || gate.heads.contains(did) {
+                                .None
+                            } else { cache_lookup(gate.cache, did, port) }
+                            if hit is .Some(entry) {
+                                frame.document = .Some(KeyDocument { did: did.clone(), bytes: entry.bytes, expires: entry.expires, disk: true })
+                            } else if jobs.len() < 6 && requests.is_empty() && did.len() == 32 && did.starts_with("did:plc:") {
+                                let raw: [u8] = did
+                                let a = std.bytes.load_u64_be(raw, 8)
+                                let b = std.bytes.load_u64_be(raw, 16)
+                                let c = std.bytes.load_u64_be(raw, 24)
+                                jobs.push(fork { fetch_plc(a, b, c, port)? })
+                                frame.lookup = did.clone()
+                                frame.async_lookup = true
+                            } else if (try document_request(did, port)) is .Ok(req) {
+                                frame.lookup = did.clone()
+                                requests.push(req)
+                            }
+                        }
+                        frames.push_back(move frame)
+                        if did.is_empty() { barrier = true }
+                        continue
+                    },
+                    .Some(.Closed(_)) | .None => { end = .Some(.Disconnected) },
+                    .Some(.Message(.Text(_))) => { end = .Some(.Rejected) },
+                    _ => continue
+                }
+            }
+            if frames.is_empty() {
+                if error is .Some(reason) { fail reason }
+                return end ?? .Rejected
+            }
+            // Start bulk I/O before draining the early lookups. This lets
+            // clients receive verified frames while later responses arrive.
+            if !requests.is_empty() { barrier = true }
+            scope {
+                let bulk: Vec<std.tasks.Task<Vec<Result<http.ClientResponse, http.ClientError>>, std.tasks.NoError>> = []
+                let results: Vec<Result<http.ClientResponse, http.ClientError>> = []
+                let expires = std.sys.Clock.now() + 300000000000
+                if !requests.is_empty() { bulk.push(fork { http.Client.execute_all(requests.view_of(), workers) }) }
+                defer { for job in move bulk { job.cancel() } }
+                // A failure never publishes that frame or anything after it.
+                while frames.pop_front() is .Some(frame) {
+                    buffered -= frame.bytes.len()
+                    if !resume.accept(frame.bytes.view_of()) { return .Rejected }
+                    count += 1
+                    state.out.clear()
+                    try {
+                        state.convert(frame.bytes.view_of())?
+                        if verify {
+                            let document = frame.document
+                            if !frame.lookup.is_empty() { let _ = pending.remove(frame.lookup) }
+                            if frame.async_lookup {
+                                let .Some(job) = jobs.try_remove(0) else { fail bad(11) }
+                                document = .Some(job.join()?)
+                            } else if !frame.lookup.is_empty() {
+                                if bulk.try_pop() is .Some(job) {
+                                    results = job.join_ok()
+                                    // Pop in request order without shifting every remaining reply.
+                                    results.reverse()
+                                }
+                                let .Some(.Ok(resp)) = results.try_pop() else { fail bad(11) }
+                                if resp.status != 200 { fail bad(12) }
+                                document = .Some(KeyDocument { did: frame.lookup, bytes: resp.body, expires })
+                            }
+                            gate.verify(ctx, frame.bytes.view_of(), document, mut state.doc)?
+                        }
+                    } catch {
+                        cbor.Error { at, fault } => {
+                            std.sys.Stdio.eprintln("bloodstream: rejected frame $count, verification=$verify, $fault at $at")
+                            return .Rejected
+                        }
+                    }
+                    if !state.out.is_empty() { child.write_all(state.out.view_of())? }
+                    if !barrier { break }
+                }
+            }
+            requests.clear()
+            if frames.is_empty() { barrier = false; pending.clear() }
         }
+        ConnectionEnd.Limit
     }
-    0
+}
+
+// Use a second instance of the same executable to keep subscriber I/O and
+// durable writes off the relay reader's event loop. Pipe backpressure is bounded.
+priv fn stream_feed(mut socket: http.WsConn, mut child: std.sys.IoChild, legacy: bool, verify: bool,
+    port: u64, limit: u64, cache: str, workers: u64, reconnect: bool)
+    -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc,
+        Crypto, secp256k1.Native, http.Client, std.tasks.Tasks, std.sys.TlsRoots, http.HostLookup }
+    fails { std.sys.IoError, http.WsConnError } {
+    let state = Converter.new("", legacy)
+    let ctx = secp256k1.Context.open() ?? return 1
+    defer ctx.close()
+    let gate = Verifier { port, cache: cache.clone() }
+    let count: u64 = 0
+    let resume = Resume { enabled: reconnect, port }
+    loop {
+        let end: ConnectionEnd = try {
+            read_connection(mut socket, mut child, mut state, mut gate, ctx, verify, workers, limit, mut count, mut resume)?
+        } catch {
+            http.WsConnError.Transport(err) => {
+                if !reconnect { fail http.WsConnError.Transport(err) }
+                .Disconnected
+            },
+            other => fail other
+        }
+        if end is .Limit { return 0 }
+        if end is .Rejected || !resume.redial(mut socket)? { return 1 }
+    }
 }
 
 fn serve_feed(args: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process,
-        std.sys.TlsRoots, http.HostLookup, Crypto } fails { std.sys.IoError } {
+        std.sys.TlsRoots, http.HostLookup, std.os.Libc, std.tasks.Tasks, Crypto, secp256k1.Native } fails { std.sys.IoError } {
     let command = std.sys.command("/proc/self/exe")
     command.args.push("fanout")
     let verify = false
+    let reconnect = false
     let legacy = false
+    let cache = ""
+    let workers: u64 = 0
     let port: u64 = 0
     let limit: u64 = 0
     let i: u64 = if !args.is_empty() && args[0] == "serve" { 1 } else { 0 }
     while i < args.len() {
         let arg = args[i].clone()
         if arg == "--verify" { verify = true }
+        else if arg == "--reconnect" { reconnect = true }
         else if arg == "--legacy" { legacy = true }
-        else if arg == "--compress" {
+        else if arg == "--key-cache" && i + 1 < args.len() {
+            i += 1
+            if args[i].is_empty() || args[i].starts_with("--") { return 2 }
+            cache = args[i].clone()
+        } else if arg == "--compress" {
             command.args.push("--dictionary")
             command.args.push("target/v2.zdict")
-        } else if (arg == "--local" || arg == "--count") && i + 1 < args.len() {
+        } else if (arg == "--local" || arg == "--count" || arg == "--lookup-workers") && i + 1 < args.len() {
             i += 1
             let n = std.num.parse_u64(args[i]) ?? return 2
             if n == 0 { return 2 }
             if arg == "--local" {
                 if n > 65535 { return 2 }
                 port = n
+            } else if arg == "--lookup-workers" {
+                if n > MAX_LOOKUPS { return 2 }
+                workers = n
             } else { limit = n }
         } else if (arg == "--port" || arg == "--limit" || arg == "--archive" || arg == "--dictionary") && i + 1 < args.len() {
             i += 1
@@ -66,25 +211,24 @@ fn serve_feed(args: Vec<str>) -> u8
             command.args.push(arg)
             command.args.push(args[i].clone())
         } else {
-            std.sys.Stdio.eprintln("usage: bloodstream [serve] [--port N] [--verify] [--archive FILE] [--compress | --dictionary FILE] [--limit N] [--legacy] [--count N]")
+            std.sys.Stdio.eprintln("usage: bloodstream [serve] [--port N] [--verify [--key-cache DIR] [--lookup-workers 1..64]] [--reconnect] [--archive FILE] [--compress | --dictionary FILE] [--limit N] [--legacy] [--count N]")
             return if arg == "--help" { 0 } else { 2 }
         }
         i += 1
     }
+    if !verify && (!cache.is_empty() || workers != 0) { return 2 }
     if !legacy { command.args.push("--v2") }
     let local = port != 0
-    let url = if local { "ws://127.0.0.1:$port/xrpc/com.atproto.sync.subscribeRepos" }
-        else { "wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos" }
-    let dial = http.WsDialConfig { allow_insecure: local, allow_private_ips: local,
-        client: http.WsClientConfig { max_frame_bytes: 4194304 } }
+    if workers == 0 { workers = if local { 32 } else { 8 } }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
     })?
     let status: u8 = try {
-        let socket = http.WsConn.connect(url, [], .None, dial)?
+        let socket = http.WsConn.connect(relay_url(port), [], .None, relay_config(port))?
         defer socket.close(http.WsClose.normal(), 500)
-        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: local, allow_private_ips: local }) } {
-            stream_feed(mut socket, mut child, legacy, verify, port, limit)?
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: local, allow_private_ips: local,
+            max_conns_per_host: workers, max_idle_total: workers, max_idle_per_host: workers }) } {
+            stream_feed(mut socket, mut child, legacy, verify, port, limit, cache, workers, reconnect)?
         }
     } catch {
         http.WsConnError.Protocol(reason) => { std.sys.Stdio.eprintln("bloodstream: $reason"); 1 },

@@ -1,7 +1,8 @@
 BLOOD ?= .toolchain/blood
 BIN = target/bloodstream
+export LIBRARY_PATH := $(abspath target/secp256k1)$(if $(LIBRARY_PATH),:$(LIBRARY_PATH))
 
-.PHONY: build check test relay native dictionary package toolchain
+.PHONY: build check test relay native dictionary package toolchain blood-deps
 toolchain: .toolchain/blood
 
 .toolchain/blood:
@@ -26,12 +27,15 @@ target/v2.zdict:
 # Only rewrite archive member names; preserve relative symlink targets.
 package: dictionary
 	echo "f631a689a829b84b042ba45bcd7a7c2f792467192c5832fcfc1fc48afbec96aa  target/v2.zdict" | sha256sum -c -
-	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
-	  --transform='flags=r;s|^\.toolchain/|licenses/blood/|;s|^comparison/\.cache/upstream/|licenses/jetstream/|;s|^|bloodstream/|' \
+	test "$$(readlink bloodstream)" = target/bloodstream
+	test "$$(readlink target/sieve)" = bloodstream
+	test -x target/bloodstream && test -x target/relay && test -x server/target/fanout
+	LC_ALL=C tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode='u+rwX,go+rX,go-w' \
+	  --transform='flags=r;s|^\.toolchain/|licenses/blood/|;s|^comparison/\.cache/upstream/|licenses/jetstream/|;s|^target/secp256k1/|licenses/secp256k1/|;s|^|bloodstream/|' \
 	  -czf target/bloodstream-linux-x86_64.tar.gz.tmp \
-	  Makefile .gitignore workspace.blood bloodstream live app/*.blood pkg/cbor/*.blood pkg/cbor/LICENSE pkg/cbor/README.md \
-	  ingest/client/*.blood ingest/setup server/app/*.blood server/workspace.blood server/Makefile \
-	  server/*.mjs server/package*.json server/README.md *.mjs *.md package*.json benchmarks/*.json benchmarks/*.md \
+	  Makefile .gitignore .gitattributes workspace.blood bloodstream live app/*.blood pkg/cbor/*.blood pkg/cbor/LICENSE pkg/cbor/README.md \
+	  ingest/client/*.blood ingest/setup ingest/secp256k1 target/secp256k1/COPYING server/app/*.blood server/workspace.blood server/Makefile \
+	  server/*.mjs server/package*.json server/README.md *.mjs README.md SERVERS.md package*.json benchmarks/*.json benchmarks/*.md \
 	  comparison/.gitignore comparison/README.md comparison/build comparison/run comparison/go-local \
 	  comparison/go.mod comparison/go.sum comparison/*.go comparison/decode.go.in comparison/servers/build \
 	  comparison/servers/fixture.go.in comparison/stream/replay.zig comparison/stream/compare.mjs \
@@ -41,13 +45,13 @@ package: dictionary
 	mv target/bloodstream-linux-x86_64.tar.gz.tmp target/bloodstream-linux-x86_64.tar.gz
 	sha256sum target/bloodstream-linux-x86_64.tar.gz
 
-build: pkg/http/package.blood
+build: blood-deps target/secp256k1/libsecp256k1.a
 	mkdir -p target
 	$(BLOOD) build sieve.main --opt 3 -o $(BIN)
 	ln -sf bloodstream target/sieve
 	ln -sf target/bloodstream bloodstream
 
-check: pkg/http/package.blood
+check: blood-deps
 	$(BLOOD) check app
 	$(BLOOD) lint app
 
@@ -55,11 +59,19 @@ test: check native dictionary
 	$(BLOOD) test --release app
 	npm test
 	$(MAKE) -C server test
+	ORDER_CHECK=1 node server/verification.mjs
+	BLOOD_THREADS=1 ORDER_CHECK=1 node server/verification.mjs
+	node server/keycache.mjs
+	node server/webdid.mjs
+	node server/reconnect.mjs
 
-pkg/http/package.blood:
+blood-deps:
 	bash ingest/setup
 
-relay: pkg/http/package.blood
+target/secp256k1/libsecp256k1.a: ingest/secp256k1
+	bash ingest/secp256k1
+
+relay: blood-deps
 	mkdir -p target
 	$(BLOOD) build relay.main --opt 3 -o target/relay
 

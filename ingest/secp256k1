@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Build the native library used by Blood 0.0.26's pkg/secp256k1. No system install.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p target/secp256k1
+stage=$(mktemp -d target/secp256k1/build.XXXXXXXX)
+trap 'rm -rf -- "$stage"' EXIT
+curl --retry 2 -fsSL https://codeload.github.com/bitcoin-core/secp256k1/tar.gz/refs/tags/v0.7.1 -o "$stage/src.tar.gz"
+echo "958f204dbafc117e73a2604285dc2eb2a5128344d3499c114dcba5de54cb7a9e  $stage/src.tar.gz" | sha256sum -c -
+tar xf "$stage/src.tar.gz" -C "$stage"
+src="$stage/secp256k1-0.7.1"
+cmake -S "$src" -B "$stage/out" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DSECP256K1_ENABLE_MODULE_RECOVERY=ON -DSECP256K1_BUILD_TESTS=OFF \
+    -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF -DSECP256K1_BUILD_CTIME_TESTS=OFF \
+    -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
+cmake --build "$stage/out" --target secp256k1
+cp "$src/COPYING" target/secp256k1/COPYING
+mv "$stage/out/lib/libsecp256k1.a" target/secp256k1/

@@ -1,0 +1,180 @@
+namespace sieve
+
+// Only public PLC response bodies accepted by the signing-key parser belong
+// here. The directory owner is trusted. SHA-256 detects accidental corruption;
+// a hit still needs the same DID, method and key checks as an HTTP response.
+struct CachedDocument {
+    bytes: Vec<u8>
+    expires: u64
+}
+
+priv const PLC_TTL_NS: u64 = 300000000000
+priv const PLC_MAX_BYTES: u64 = 65536
+priv const PLC_HEADER: u64 = 64
+
+priv fn cache_name(cache: str, did: str, port: u64) -> Option<str> {
+    if cache.is_empty() || port > 65535 || did.len() != 32 || !did.starts_with("did:plc:") { return .None }
+    for c in std.bytes.of_str(did).view_of()[8..] {
+        if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') { return .None }
+    }
+    if port == 0 { .Some("directory-$did") } else { .Some("local-$port-$did") }
+}
+
+priv fn cache_invalid() -> std.os.Errno { std.os.Errno { code: std.os.EINVAL } }
+
+// Walk one component per openat: O_NOFOLLOW on a whole path would still
+// follow intermediate links and even a final link with a trailing slash.
+priv fn cache_dir(cache: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    // Linux O_PATH needs only search access to ancestors, including /.
+    let flags = std.os.o_directory() | std.os.o_nofollow() | if std.os.linux() { 0x200000 } else { std.os.O_RDONLY }
+    let root = std.os.open(if cache.starts_with("/") { "/" } else { "." }, flags, 0u32)?
+    let dir = std.os.DirFd.from_raw(std.os.into_raw(move root))
+    for part in std.text.split(cache, "/") {
+        if part.is_empty() || part == "." { continue }
+        let next = try { dir.open_at_bytes(std.bytes.of_str(part).view_of(), flags, 0u32)? } catch {
+            std.os.Errno { code } => {
+                dir.close_quiet()
+                fail std.os.Errno { code }
+            }
+        }
+        dir.close_quiet()
+        dir = std.os.DirFd.from_raw(std.os.into_raw(move next))
+    }
+    defer dir.close_quiet()
+    let st = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.os.current_euid() != .Some(std.sys.stat_uid(st)) || (std.sys.stat_mode(st) & 0o7777) != 0o700 {
+        fail cache_invalid()
+    }
+    dir.open_dir_at_nofollow(".")?
+}
+
+priv fn cache_file(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is .File && std.sys.stat_nlink(st) == 1
+        && std.os.current_euid() == .Some(std.sys.stat_uid(st)) && (std.sys.stat_mode(st) & 0o7777) == 0o600
+}
+
+// CLOCK_MONOTONIC is shared across processes on Linux. Also bound the
+// lifetime by elapsed wall time (including suspend) and file age. Touching
+// or copying a file can never extend the two checksummed timestamps.
+priv fn cache_deadline(saved: u64, wall: u64, modified: i64, now: u64, utc: i64) -> u64 {
+    if saved == 0 || saved > now || wall == 0 || modified <= 0 || modified > utc || wall > utc.to_u64() { return 0 }
+    let age = std.num.max(now - saved, utc.to_u64() - std.num.min(wall, modified.to_u64()))
+    if age >= PLC_TTL_NS || now > std.u64.MAX - PLC_TTL_NS { return 0 }
+    now + (PLC_TTL_NS - age)
+}
+
+priv fn read_document(cache: str, name: str, did: str, port: u64) -> CachedDocument
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let dir = cache_dir(cache)?
+    defer dir.close_quiet()
+    if !cache_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail cache_invalid() }
+    let fd = dir.open_at_bytes(std.bytes.of_str(name).view_of(),
+        std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+    defer std.os.close_quiet(move fd)
+    let st = fd.fstat()?
+    let meta = std.sys.stat_meta(st)
+    if !cache_file(st) || meta.len <= PLC_HEADER + 32 || meta.len > PLC_HEADER + PLC_MAX_BYTES + 32 {
+        fail cache_invalid()
+    }
+    let buf = std.bytes.Bytes.with_capacity(meta.len)
+    buf.resize(meta.len, 0)
+    let at: u64 = 0
+    while at < meta.len {
+        let n = fd.read(mut buf.slice_mut(at, meta.len))?
+        if n == 0 { fail cache_invalid() }
+        at += n
+    }
+    let data = buf.view_of()
+    let end = meta.len - 32
+    if !std.bytes.eq(data[..8], b"BLDPLC01") || std.bytes.load_u64_be(data, 8) != port
+        || !std.bytes.eq(data[16..48], std.bytes.of_str(did).view_of())
+        || !std.bytes.eq(std.crypto.sha256(data[..end]), data[end..]) { fail cache_invalid() }
+    let expires = cache_deadline(std.bytes.load_u64_be(data, 48), std.bytes.load_u64_be(data, 56),
+        meta.modified.ns, std.sys.Clock.now(), std.sys.Clock.wall().ns)
+    if expires == 0 { fail cache_invalid() }
+    CachedDocument { bytes: data[PLC_HEADER..end].to_vec(), expires }
+}
+
+// Prefer this single snapshot for in-memory reuse: two separate reads can
+// straddle a rename and attribute a new document's deadline to the old key.
+fn cache_lookup(cache: str, did: str, port: u64) -> Option<CachedDocument> needs { std.os.Libc, std.sys.Clock } {
+    let .Some(name) = cache_name(cache, did, port) else { return .None }
+    .Some(read_document(cache, name, did, port) ?? return .None)
+}
+
+priv fn write_document(cache: str, name: str, did: str, port: u64, bytes: [u8], saved: u64)
+    needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let wall = std.sys.Clock.wall().ns
+    let now = std.sys.Clock.now()
+    if saved == 0 || saved > now || now - saved >= PLC_TTL_NS || wall <= 0 || wall.to_u64() <= now - saved { return }
+    let dir = cache_dir(cache)?
+    defer dir.close_quiet()
+    let safe = try { cache_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+        std.os.Errno { code } => code == std.os.ENOENT
+    }
+    if !safe { return }
+    let data = std.bytes.Bytes.with_capacity(PLC_HEADER + bytes.len())
+    data.push_bytes(b"BLDPLC01")
+    data.push_u64_be(port)
+    data.push_str(did)
+    data.push_u64_be(saved)
+    data.push_u64_be(wall.to_u64() - (now - saved))
+    data.push_bytes(bytes)
+    let tmp = ".$name.$saved"
+    let fd = dir.open_at_bytes(std.bytes.of_str(tmp).view_of(),
+        std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600u32)?
+    errdefer { let _ = try dir.unlink_at(tmp, 0) }
+    {
+        errdefer std.os.close_quiet(move fd)
+        if !cache_file(fd.fstat()?) { fail cache_invalid() }
+        std.os.write_all(fd, data.view_of())?
+        std.os.write_all(fd, std.crypto.sha256(data.view_of()))?
+    }
+    std.os.close(move fd)?
+    // Best-effort cache: publish atomically, without two syncs per new DID.
+    // After a crash a missing or torn entry is a miss. Control removals
+    // still sync the directory; event archive durability is independent.
+    dir.rename_at_bytes(std.bytes.of_str(tmp).view_of(), dir, std.bytes.of_str(name).view_of())?
+}
+
+// Preserve the fetch deadline even if verification waited behind other jobs.
+fn cache_store_until(cache: str, did: str, port: u64, bytes: [u8], expires: u64) needs { std.os.Libc, std.sys.Clock } {
+    let .Some(name) = cache_name(cache, did, port) else { return }
+    if bytes.is_empty() || bytes.len() > PLC_MAX_BYTES || expires <= PLC_TTL_NS { return }
+    write_document(cache, name, did, port, bytes, expires - PLC_TTL_NS) ?? return
+}
+
+fn cache_forget(cache: str, did: str, port: u64) needs { std.os.Libc } {
+    let .Some(name) = cache_name(cache, did, port) else { return }
+    let dir = cache_dir(cache) ?? return
+    defer dir.close_quiet()
+    let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return
+    if !cache_file(st) { return }
+    dir.unlink_at(name, 0) ?? return
+    dir.sync() ?? return
+}
+
+test "PLC cache deadlines preserve elapsed time and expire exactly at five minutes" {
+    let saved: u64 = 100
+    let wall: u64 = 1000
+    let now = saved + PLC_TTL_NS - 1
+    assert cache_deadline(saved, wall, 1000, now, 1000) == now + 1
+    assert cache_deadline(saved, wall, 1000, now + 1, 1000) == 0
+    assert cache_deadline(saved, wall, 1000, saved, 300000001000) == 0
+    assert cache_deadline(saved, wall, 1000, saved, 999) == 0
+    assert cache_deadline(saved, wall, 1000, saved - 1, 1000) == 0
+    assert cache_deadline(saved, wall, 1000, saved, 290000001000) == saved + 10000000000
+}
+
+test "PLC cache names require a complete lowercase base32 DID and distinguish each resolver" {
+    let did = "did:plc:abcdefghijklmnopqrstuv27"
+    assert cache_name("", did, 0).is_none()
+    assert cache_name(".", did, 0) == .Some("directory-$did")
+    assert cache_name(".", did, 1234) == .Some("local-1234-$did")
+    assert cache_name(".", did, 65536).is_none()
+    assert cache_name(".", "did:plc:abcdefghijklmnopqrstuv2/", 0).is_none()
+    assert cache_name(".", "did:plc:abcdefghijklmnopqrstuv20", 0).is_none()
+    assert cache_name(".", "did:plc:abcdefghijklmnopqrstuv2A", 0).is_none()
+    assert cache_name(".", "did:plc:abcd", 0).is_none()
+    assert cache_name(".", "did:web:abcdefghijklmnopqrstuv27", 0).is_none()
+}

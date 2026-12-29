@@ -101,6 +101,7 @@ priv fn serve(port: u16, v2: bool, wait: bool, limit: u64, path_log: str, dictio
         batch.items[0] = Watch { fd: if eof { -1 } else { listener.borrow().raw_fd() } }
         batch.items[1] = Watch { fd: if started && !eof { 0 } else { -1 } }
         let pending = false
+        let deadline = drain_until
         for i in 0..clients.len() {
             if clients[i].open && clients[i].filters.next != 0 && !clients[i].closing {
                 archive.pump(fd, mut clients[i], mut codec, mut input.doc)?
@@ -112,10 +113,21 @@ priv fn serve(port: u16, v2: bool, wait: bool, limit: u64, path_log: str, dictio
                 events |= std.os.POLLOUT
                 if clients[i].deadline == 0 { clients[i].deadline = before + TIMEOUT }
             }
+            if clients[i].stalled || (clients[i].closing && clients[i].output.is_empty()) { pending = true }
+            let due = clients[i].deadline
+            if due != 0 && (deadline == 0 || due < deadline) { deadline = due }
             batch.items[i + 2] = Watch { fd: clients[i].fd.borrow().raw_fd(), events }
         }
+        // Input, accepts and client I/O all wake poll. Replay and cleanup
+        // need an immediate turn. Round up so sub-ms deadlines never spin.
+        let wait_ms: i32 = -1
+        if pending { wait_ms = 0 }
+        else if deadline != 0 {
+            let now = std.sys.Clock.now()
+            wait_ms = if deadline <= now { 0 } else { ((deadline - now + 999999) / 1000000).to_i32() }
+        }
         try {
-            let _ = Poll.wait(mut batch, std.ffi.CNfds.from_u64(clients.len() + 2), if pending { 0 } else { 250 })?
+            let _ = Poll.wait(mut batch, std.ffi.CNfds.from_u64(clients.len() + 2), wait_ms)?
         } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }

@@ -12,11 +12,23 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { decodeAll } from '@atproto/lex-cbor'
 import { WebSocketServer } from 'ws'
 import assert from 'node:assert/strict'
+import { progress } from './progress.mjs'
 
 const [dir, names = 'bloodstream,jetstream,stream', clients = '1000', size = '1000', repeats = '3'] = process.argv.slice(2)
 const n = Number(size)
 const subscribers = Number(clients)
+const perWorker = Number(process.env.CLIENTS_PER_WORKER ?? 125)
+assert(Number.isSafeInteger(perWorker) && perWorker>0 && Math.ceil(subscribers/perWorker)<=64,
+  'set CLIENTS_PER_WORKER for 1–64 load generator workers')
 const rate = Number(process.env.COMMITS_PER_SECOND || 0)
+const plcDelay = Number(process.env.PLC_DELAY_MS ?? 0)
+assert(Number.isSafeInteger(plcDelay) && plcDelay>=0 && plcDelay<=500)
+const filtered = process.env.MATCH_FILTER === '1'
+const captured = process.env.CAPTURED === '1'
+const lookupWorkers=Number(process.env.LOOKUP_WORKERS??0)
+assert(Number.isSafeInteger(lookupWorkers) && lookupWorkers>=0 && lookupWorkers<=64)
+const baselineWorkers=Number(process.env.BASELINE_LOOKUP_WORKERS??0)
+assert(Number.isSafeInteger(baselineWorkers) && baselineWorkers>=0 && baselineWorkers<=64)
 const diagnostics = process.env.LATENCY_DETAIL === '1'
 const byteCheck = process.env.CHECK_BYTES === '1'
 assert(Number.isSafeInteger(rate) && rate >= 0)
@@ -26,7 +38,8 @@ assert(order.every(name=>modes.includes(name)),`server list must be comma-delimi
 assert(!byteCheck || order.every(name=>name.startsWith('bloodstream')), 'CHECK_BYTES requires Bloodstream wire order and formatting')
 assert(dir && Number.isInteger(subscribers) && subscribers > 0 && subscribers <= 4096 &&
   Number.isInteger(n) && n > 0 && n <= 10000 && Number.isInteger(+repeats) && +repeats > 0)
-const input = readFileSync(resolve(dir, 'signed.frames'))
+assert(!captured || !byteCheck, 'captured mode requires per-client JSON checks')
+const input = readFileSync(resolve(dir, captured ? 'captured.frames' : 'signed.frames'))
 const frames = []
 let offset = 0
 while (frames.length < n) {
@@ -38,10 +51,17 @@ while (frames.length < n) {
 const capture = input.subarray(0, offset)
 const expected = spawnSync('target/sieve', ['events'], {input: capture, maxBuffer: 64 << 20})
 assert.equal(expected.status, 0)
+const keys = captured ? new Map() : null
 const cids = expected.stdout.toString().trim().split('\n').map((s,i) => {
   const p = JSON.parse(s).payload
-  assert.equal(p.operation,'create')
-  assert.equal(p.rkey,`bs${String(i).padStart(8,'0')}`)
+  if (captured) {
+    const key = JSON.stringify([p.did,p.rev,p.operation,p.collection,p.rkey])
+    assert(!keys.has(key))
+    keys.set(key,i)
+  } else {
+    assert.equal(p.operation,'create')
+    assert.equal(p.rkey,`bs${String(i).padStart(8,'0')}`)
+  }
   assert.equal(p.seq,i+1)
   return p.cid
 })
@@ -49,20 +69,39 @@ const cids = expected.stdout.toString().trim().split('\n').map((s,i) => {
 // expected JSON just once before timing. Only Bloodstream preserves this order.
 const reference = byteCheck ? new SharedArrayBuffer(expected.stdout.length) : null
 if (reference) new Uint8Array(reference).set(expected.stdout)
-assert.equal(cids.length, n)
+const eventCount = cids.length
+assert(eventCount>0 && eventCount*subscribers<=40960000)
+const starts = [0]
+const identities = new Set()
 for (const [i, frame] of frames.entries()) {
-  const [, event] = decodeAll(frame)
-  assert.equal(event.ops.length, 1)
-  assert.equal(event.ops[0].path, `app.bsky.feed.post/bs${String(i).padStart(8,'0')}`)
-  assert.equal(event.ops[0].cid.toString(), cids[i])
+  const [header, event] = decodeAll(frame)
+  assert.equal(header.t,'#commit')
+  assert(event.ops.length>0 && (captured || event.ops.length===1))
+  identities.add(event.repo)
+  for (const [j,op] of event.ops.entries()) {
+    const index = starts[i]+j
+    if (captured) {
+      assert(/^did:plc:[a-z2-7]{24}$/.test(event.repo))
+      assert(keys.get(JSON.stringify([event.repo,event.rev,op.action,...op.path.split('/')]))===index)
+    } else assert.equal(op.path, `app.bsky.feed.post/bs${String(i).padStart(8,'0')}`)
+    assert(op.cid?.toString()===cids[index])
+  }
+  starts.push(starts[i]+event.ops.length)
 }
+assert.equal(starts.at(-1),eventCount)
 const ticks = Number(execFileSync('getconf', ['CLK_TCK']))
 const cores = process.env.SERVER_CPUS || '8,10,12,14'
 const trialLimit = 45000 + (rate ? Math.ceil(1000*n/rate) : 0)
 const path = '/xrpc/network.bsky.jetstream.subscribeEvents'
-const report = {clients: subscribers, commits: n, server_cpus: cores, tick_hz: ticks, node: process.version,
+const report = {clients: subscribers, commits: n, events:eventCount, identities:identities.size,
+  server_cpus: cores, tick_hz: ticks, node: process.version,
+  client_workers:Math.ceil(subscribers/perWorker), clients_per_worker:perWorker,
   input_sha256: createHash('sha256').update(capture).digest('hex'), runs: []}
 if (rate) report.target_commits_s = rate
+if (plcDelay) report.plc_delay_ms = plcDelay
+if (filtered) report.filter = captured ? 'kinds=commit' : 'collections=app.bsky.feed.post&kinds=commit'
+if (captured) report.source = 'captured'
+if (lookupWorkers) report.bloodstream_lookup_workers=lookupWorkers
 if (byteCheck) report.client_validation = 'ordered-bytes'
 const current = process.env.BLOODSTREAM_BIN || 'target/bloodstream'
 const baseline = process.env.BLOODSTREAM_BASELINE
@@ -71,13 +110,16 @@ if (names.includes('bloodstream')) report.bloodstream_sha256 = digest(current)
 if (names.includes('bloodstream-baseline')) {
   assert(baseline, 'set BLOODSTREAM_BASELINE to a previous executable')
   report.baseline_sha256 = digest(baseline)
+  if (baselineWorkers) report.baseline_lookup_workers=baselineWorkers
 }
 function sample(pids) {
   let rss = 0, cpu = 0
   const perProcess = []
   for (const pid of pids) {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8').split(' ')
-    const user = Number(stat[13]), system = Number(stat[14])
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const stat = raw.slice(raw.lastIndexOf(')')+2).split(' ')
+    const user = Number(stat[11]), system = Number(stat[12])
+    assert(Number.isSafeInteger(user) && Number.isSafeInteger(system))
     cpu += user + system
     perProcess.push({user,system})
     rss += Number(readFileSync(`/proc/${pid}/status`, 'utf8').match(/VmRSS:\s+(\d+)/)[1])
@@ -89,8 +131,8 @@ function sample(pids) {
 // delay and the time to reach all subscribers visible for each event.
 function detail(latency, before, after) {
   const ms = x => +x.toFixed(3)
-  const events = Array.from({length:n},(_,i)=>{
-    const row = Float64Array.from({length:subscribers},(_,s)=>latency[s*n+i]).sort()
+  const events = Array.from({length:eventCount},(_,i)=>{
+    const row = Float64Array.from({length:subscribers},(_,s)=>latency[s*eventCount+i]).sort()
     return {index:i, first:ms(row[0]), middle:ms(row[Math.floor(subscribers/2)]),
       last:ms(row.at(-1)), spread:ms(row.at(-1)-row[0])}
   })
@@ -103,7 +145,7 @@ function detail(latency, before, after) {
   return {process_cpu:after.perProcess.map(({user,system},i)=>({
     user_s:(user-before.perProcess[i].user)/ticks, system_s:(system-before.perProcess[i].system)/ticks})),
     event_summary_ms:summary(events), first_64_ms:summary(events.slice(0,64)),
-    after_64_ms:n>64?summary(events.slice(64)):null,
+    after_64_ms:eventCount>64?summary(events.slice(64)):null,
     latest_first_ms:events.toSorted((a,b)=>b.first-a.first).slice(0,5),
     latest_last_ms:events.toSorted((a,b)=>b.last-a.last).slice(0,5)}
 }
@@ -126,12 +168,20 @@ async function waitForListener(addr) {
 }
 async function trial(name) {
   const tmp = mkdtempSync(resolve(dir, 'trial-'))
+  let lookups = 0, pending=0, peakPending=0
   const fixture = createServer((req, res) => {
     const route = new URL(req.url, 'http://localhost').pathname
     res.setHeader('content-type', 'application/json')
     if (route.endsWith('listHosts')) return res.end('{"hosts":[]}')
     if (route.endsWith('listRepos')) return res.end('{"repos":[]}')
-    if (/^\/did:plc:[a-z2-7]{24}$/.test(route)) return res.end(readFileSync(resolve(dir, route.slice(1))))
+    if (/^\/did:plc:[a-z2-7]{24}$/.test(route)) {
+      lookups++
+      peakPending=Math.max(peakPending,++pending)
+      res.once('close',()=>pending--)
+      const doc = readFileSync(resolve(dir, route.slice(1)))
+      if (plcDelay) return setTimeout(()=>res.end(doc),plcDelay)
+      return res.end(doc)
+    }
     res.writeHead(404).end('{}')
   })
   const ws = new WebSocketServer({server: fixture, perMessageDeflate: false})
@@ -147,6 +197,8 @@ async function trial(name) {
   const upstream = once(ws, 'connection')
   const blood = name.startsWith('bloodstream')
   const args = blood ? [name === 'bloodstream-baseline' ? baseline : current, 'serve', '--local', port,
+    ...(lookupWorkers && name==='bloodstream' ? ['--lookup-workers',String(lookupWorkers)] : []),
+    ...(baselineWorkers && name==='bloodstream-baseline' ? ['--lookup-workers',String(baselineWorkers)] : []),
     ...(name === 'bloodstream-no-verify' ? [] : ['--verify']), '--port', addr.split(':')[1],
     ...(name === 'bloodstream-no-archive' ? [] : ['--archive', tmp+'/history.bstream'])] :
     name === 'jetstream' ? ['comparison/.cache/jetstream', 'serve', '--addr='+addr, '--data-dir='+tmp,
@@ -170,13 +222,14 @@ async function trial(name) {
     if (name === 'jetstream') [socket] = await once(ws, 'connection')
     socket.on('close', () => failure.reject(Error('relay disconnected')))
     await waitForListener(addr)
-    const sent = new Float64Array(new SharedArrayBuffer(n*8))
-    const latency = new Float64Array(new SharedArrayBuffer(n*subscribers*8))
+    const sent = new Float64Array(new SharedArrayBuffer(eventCount*8))
+    const latency = new Float64Array(new SharedArrayBuffer(eventCount*subscribers*8))
     const ready = [], done = []
-    for (let i = 0; i < subscribers; i += 125) {
-      const count = Math.min(subscribers - i, 125)
+    for (let i = 0; i < subscribers; i += perWorker) {
+      const count = Math.min(subscribers - i, perWorker)
       const worker = new Worker(new URL('./load-client.mjs', import.meta.url), {workerData: {
-        url: 'ws://'+addr+path, count, sent, cids, reference, latency: latency.subarray(i*n,(i+count)*n)}})
+        url: 'ws://'+addr+path+(filtered ? '?'+report.filter : ''), count, sent, cids, keys, reference,
+        latency: latency.subarray(i*eventCount,(i+count)*eventCount)}})
       workers.push(worker)
       const ok = Promise.withResolvers(), result = Promise.withResolvers()
       worker.on('error', failure.reject)
@@ -202,7 +255,7 @@ async function trial(name) {
         if (remaining > 0) await delay(remaining)
         if (socket.readyState !== socket.OPEN) throw Error('relay disconnected during paced run')
       }
-      sent[i] = Number(process.hrtime.bigint())
+      sent.fill(Number(process.hrtime.bigint()),starts[i],starts[i+1])
       socket.send(frame)
     }
     const results = await Promise.all(done)
@@ -210,19 +263,21 @@ async function trial(name) {
     clearInterval(meter)
     const elapsed = (Math.max(...results.map(r=>r.last)) - sent[0])/1e9
     const trace = diagnostics ? detail(latency,before,after) : undefined
+    const delivery = progress(latency,sent)
     latency.sort()
-    assert(latency[0] > 0)
+    assert(latency[0] > 0 && Number.isFinite(latency.at(-1)))
     const quantile = q => +latency[Math.floor((latency.length-1)*q)].toFixed(3)
     const cpuSeconds = (after.cpu-before.cpu)/ticks
-    return {name, trace, deliveries: latency.length, bytes: results.reduce((a,r)=>a+r.bytes,0), seconds: elapsed,
-      send_seconds:(sent[n-1]-sent[0])/1e9,
+    return {name, trace, ...delivery, plc_lookups:lookups, peak_plc_requests:peakPending,
+      deliveries: latency.length, bytes: results.reduce((a,r)=>a+r.bytes,0), seconds: elapsed,
+      send_seconds:(sent.at(-1)-sent[0])/1e9,
       deliveries_s: Math.round(latency.length/elapsed), cpu_seconds:cpuSeconds, avg_cores:+(cpuSeconds/elapsed).toFixed(2),
       initial_rss_kib:before.rss, peak_rss_kib:Math.max(peak,after.rss), p50_ms:quantile(.5), p95_ms:quantile(.95), p99_ms:quantile(.99)}
   }
   try {
     return await Promise.race([measure(), failure.promise])
   } catch (e) {
-    console.error(log)
+    if (!captured) console.error(log)
     throw e
   } finally {
     clearTimeout(timer)

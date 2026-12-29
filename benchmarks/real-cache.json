@@ -1,0 +1,40 @@
+{
+  "input_sha256": "b5a9e20e3f1791e1b8e87b8301de0e6da8dfd527e982a873e132baf89b7392ca",
+  "bloodstream_sha256": "802329d4e63f8873cf9cf3683358889c6c6d63a8552057d1f893b4deadfba9b2",
+  "plc_delay_ms": 10,
+  "commits": 256,
+  "events": 256,
+  "identities": 252,
+  "pairs": [
+    {
+      "cold": {
+        "plc_lookups": 252,
+        "elapsed_ms": 157.608118
+      },
+      "warm": {
+        "plc_lookups": 0,
+        "elapsed_ms": 27.493145000000027
+      }
+    },
+    {
+      "cold": {
+        "plc_lookups": 252,
+        "elapsed_ms": 147.621595
+      },
+      "warm": {
+        "plc_lookups": 0,
+        "elapsed_ms": 28.10134199999993
+      }
+    },
+    {
+      "cold": {
+        "plc_lookups": 252,
+        "elapsed_ms": 166.89650300000005
+      },
+      "warm": {
+        "plc_lookups": 0,
+        "elapsed_ms": 36.428675
+      }
+    }
+  ]
+}

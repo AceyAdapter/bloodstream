@@ -1,0 +1,64 @@
+{
+  "clients": 1000,
+  "duration_ms": 3000,
+  "server_cpus": "8,10,12,14",
+  "tick_hz": 100,
+  "bloodstream_sha256": "4f487cae6f384131fa584208560f80b699000f6da82e30619f9cdf4036ab587e",
+  "baseline_sha256": "5fc249e3706c4191590c6707aae2638c4630b7c32f7da121814d21a4ee8feea0",
+  "runs": [
+    {
+      "name": "baseline",
+      "elapsed_ms": 3002.578,
+      "voluntary_switches": 12,
+      "cpu_ticks": 1,
+      "initial_rss_kib": 8988,
+      "final_rss_kib": 8988,
+      "deliveries": 1000
+    },
+    {
+      "name": "bloodstream",
+      "elapsed_ms": 3003.439,
+      "voluntary_switches": 1,
+      "cpu_ticks": 0,
+      "initial_rss_kib": 8848,
+      "final_rss_kib": 8848,
+      "deliveries": 1000
+    },
+    {
+      "name": "bloodstream",
+      "elapsed_ms": 3001.122,
+      "voluntary_switches": 1,
+      "cpu_ticks": 0,
+      "initial_rss_kib": 8908,
+      "final_rss_kib": 8908,
+      "deliveries": 1000
+    },
+    {
+      "name": "baseline",
+      "elapsed_ms": 3003.005,
+      "voluntary_switches": 12,
+      "cpu_ticks": 1,
+      "initial_rss_kib": 8948,
+      "final_rss_kib": 8948,
+      "deliveries": 1000
+    },
+    {
+      "name": "baseline",
+      "elapsed_ms": 3003.124,
+      "voluntary_switches": 12,
+      "cpu_ticks": 1,
+      "initial_rss_kib": 8840,
+      "final_rss_kib": 8840,
+      "deliveries": 1000
+    },
+    {
+      "name": "bloodstream",
+      "elapsed_ms": 3003.364,
+      "voluntary_switches": 0,
+      "cpu_ticks": 0,
+      "initial_rss_kib": 8988,
+      "final_rss_kib": 8988,
+      "deliveries": 1000
+    }
+  ]
+}

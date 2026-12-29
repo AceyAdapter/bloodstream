@@ -3,6 +3,7 @@ namespace fanout
 const XRPC: str = "/xrpc/network.bsky.jetstream.subscribeEvents"
 priv const TAG: str = "network.bsky.jetstream.subscribeEvents#"
 
+@derive(Eq, Hash)
 struct Filters {
     next: u64 = 0
     compressed: bool = false

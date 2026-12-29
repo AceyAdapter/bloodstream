@@ -4,6 +4,7 @@ import { mkdtempSync, appendFileSync, readFileSync, writeFileSync, rmSync, exist
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
+import { createHash } from 'node:crypto'
 import { connect } from 'node:net'
 import { test } from 'node:test'
 import WebSocket from 'ws'
@@ -61,6 +62,29 @@ function commit(did, collection, text = 'hello') {
   }
 }
 
+test('idle listener wakes for handshake expiry, ping, new input and EOF', {timeout:10000}, async t => {
+  const s = await server(t, '--wait')
+  const feed = await subscribe(t, s.url)
+  const partial = connect(Number(new URL(s.url).port),'127.0.0.1')
+  t.after(()=>partial.destroy())
+  const closed = once(partial,'close')
+  await once(partial,'connect')
+  const start = performance.now()
+  partial.write('GET /subscribe HTTP/1.1\r\n')
+  await closed
+  assert(performance.now()-start >= 4500, 'partial handshake closed early')
+  const pong = once(feed.ws,'pong')
+  feed.ws.ping('awake')
+  assert.equal((await pong)[0].toString(),'awake')
+  const line = JSON.stringify(commit(alice,post))
+  const delivered = once(feed.ws,'message')
+  s.stdin.write(line+'\n')
+  await delivered
+  await s.finish()
+  assert.equal((await feed.closed)[0],1000)
+  assert.deepEqual(feed.messages,[line])
+})
+
 test('legacy fanout, repeated filters, escaped DID, exact and namespace boundaries, ping', { timeout: 8000 }, async t => {
   const s = await server(t)
   const all = await subscribe(t, s.url)
@@ -112,6 +136,34 @@ test('v2 envelopes, kinds and shared filters, delete without record', { timeout:
   assert.deepEqual(feed.messages, [0, 1, 2, 3, 5].map(i => lines[i]))
   assert.deepEqual(selected.messages, [0, 3, 4].map(i => lines[i]))
   assert.deepEqual(only.messages, [lines[4]])
+})
+
+test('interleaved duplicate filters across multiple 64-group boundaries', { timeout: 15000 }, async t => {
+  const s = await server(t, '--v2')
+  const readers = []
+  const collection = i => `org.test.item${i}`
+  for (let i = 0; i < 130; i++) {
+    const query = `?collections=${collection(i)}&dids=${alice}&kinds=commit`
+    readers.push({client: await subscribe(t, s.url + query), i})
+  }
+  for (const i of [0, 1, 63, 64, 127, 128, 129]) {
+    const query = `?kinds=commit&dids=${encodeURIComponent(alice)}&collections=${collection(i)}`
+    readers.push({client: await subscribe(t, s.url + query), i})
+  }
+  const none = await subscribe(t, `${s.url}?collections=${collection(1)}&dids=${bob}&kinds=commit`)
+  const wrongKind = await subscribe(t, `${s.url}?collections=${collection(1)}&dids=${alice}&kinds=sync`)
+  const all = await subscribe(t, `${s.url}?collections=org.test.*`)
+  const indices = [129, 64, 63, 1, 0, 1, 128, 127, 64, 63, 129, 0]
+  const lines = indices.map((i, j) => row(j + 1, collection(i)))
+  await s.finish(lines.join('\n') + '\n')
+  await Promise.all([none.closed, wrongKind.closed, all.closed])
+  assert.deepEqual(none.messages, [])
+  assert.deepEqual(wrongKind.messages, [])
+  assert.deepEqual(all.messages, lines)
+  for (const {client, i} of readers) {
+    assert.equal((await client.closed)[0], 1000)
+    assert.deepEqual(client.messages, lines.filter((_, j) => indices[j] === i))
+  }
 })
 
 test('WebSocket length boundaries and receive-only subscription', { timeout: 8000 }, async t => {
@@ -193,24 +245,29 @@ test('connection limit and slot reuse', { timeout: 8000 }, async t => {
   for (const c of [...clients, fresh]) assert.deepEqual(c.messages, c === clients[12] ? [] : [line])
 })
 
-test('paused consumer is evicted while a healthy reader receives every message', { timeout: 15000 }, async t => {
-  const s = await server(t)
-  const slow = await subscribe(t, s.url)
-  slow.ws.pause()
-  const fast = await subscribe(t, s.url)
-  const line = JSON.stringify(commit(alice, post, 'x'.repeat(48 * 1024)))
-  for (let i = 0; i < 256; i++) {
-    const next = once(fast.ws, 'message')
-    s.stdin.write(line + '\n')
-    await next
-  }
-  const log = await s.finish()
-  await fast.closed
-  assert.equal(fast.messages.length, 256)
-  assert.match(log, /events=256 skipped=0 slow=1/)
-  slow.ws.resume()
-  assert.equal((await slow.closed)[0], 1006)
-})
+for (const filtered of [false, true]) {
+  test(`paused consumer is evicted while a healthy reader receives every ${filtered ? 'matching ' : ''}message`, { timeout: 15000 }, async t => {
+    const s = await server(t)
+    const url = filtered ? `${s.url}?wantedCollections=${post}&wantedDids=${alice}` : s.url
+    const slow = await subscribe(t, url)
+    slow.ws.pause()
+    const fast = await subscribe(t, url)
+    const line = JSON.stringify(commit(alice, post, 'x'.repeat(48 * 1024)))
+    const skip = filtered ? JSON.stringify(commit(alice, like)) + '\n' : ''
+    for (let i = 0; i < 256; i++) {
+      const next = once(fast.ws, 'message')
+      s.stdin.write(skip + line + '\n')
+      await next
+    }
+    const log = await s.finish()
+    await fast.closed
+    assert.equal(fast.messages.length, 256)
+    assert(fast.messages.every(message => message === line))
+    assert.match(log, filtered ? /events=512 skipped=0 slow=1/ : /events=256 skipped=0 slow=1/)
+    slow.ws.resume()
+    assert.equal((await slow.closed)[0], 1006)
+  })
+}
 
 function history(t) {
   const dir = mkdtempSync(join(tmpdir(), 'bloodstream-'))
@@ -253,6 +310,18 @@ test('exclusive archive, torn tail, replay across restart, inclusive filter and 
   assert.equal(run().status, 1)
   const input = Array.from({length:320}, (_,i) => row(i+1,i%2 ? post : like))
   await s.finish(input.join('\n')+'\n')
+  // Independently reconstruct the original record format. Reader and writer
+  // changing in lockstep must not silently change existing archives.
+  const bytes = [Buffer.from('BLDSTRM2')]
+  for (const [i,line] of input.entries()) {
+    const header = Buffer.alloc(16)
+    const payload = Buffer.from(line)
+    header.writeUInt32BE(payload.length,0)
+    header.writeUInt32BE(0xffffffff-payload.length,4)
+    header.writeBigUInt64BE(BigInt(i+1),8)
+    bytes.push(header,payload,createHash('sha256').update(payload).digest())
+  }
+  assert(readFileSync(file).equals(Buffer.concat(bytes)))
   appendFileSync(file, Buffer.alloc(7))
   const second = await server(t,...opts)
   const c = await subscribe(t,`${second.url}?cursor=30&collections=${post}`)
@@ -301,12 +370,17 @@ test('the last observed live event survives abrupt process termination', {timeou
   const opts = ['--v2','--archive',file]
   const first = await server(t,...opts)
   const live = await subscribe(t,first.url)
-  const observed = once(live.ws,'message')
+  const url = `${first.url}?collections=${post}&kinds=commit`
+  const selected = await subscribe(t,url)
+  const twin = await subscribe(t,url)
+  const observed = Promise.all([live, selected, twin].map(c => once(c.ws, 'message')))
   first.stdin.write(row(50)+'\n')
   await observed
   await first.crash()
-  await live.closed
-  assert.deepEqual(live.messages,[row(1)])
+  for (const c of [live, selected, twin]) {
+    await c.closed
+    assert.deepEqual(c.messages,[row(1)])
+  }
 
   const second = await server(t,...opts)
   const replay = await subscribe(t,second.url+'?cursor=1')
@@ -338,13 +412,20 @@ test('dictionary download, unknown ID rejection, independent Zstd decode for liv
       return {data, closed: once(ws,'close')}
     }
     const live = await binary(query)
+    const posts = query + `&collections=${post}`
+    const a = await binary(posts)
+    const text = await subscribe(t, `${s.url}?collections=${post}`)
+    const b = await binary(posts)
     s.stdin.write(row(100,post,'hello'.repeat(1000))+'\n')
     await once(all.ws,'message')
     const replay = await binary(query+'&cursor=1')
-    await s.finish(row(101))
-    await Promise.all([all.closed,live.closed,replay.closed])
+    const filteredReplay = await binary(posts+'&cursor=1')
+    await s.finish([row(101,like),row(102),row(103,like),row(104)].join('\n')+'\n')
+    await Promise.all([all,live,replay,a,b,text,filteredReplay].map(c=>c.closed))
     assert.deepEqual(live.data,replay.data)
-    assert.equal(live.data.length,2)
+    assert.equal(live.data.length,5)
+    assert.deepEqual(text.messages,[0,2,4].map(i=>all.messages[i]))
+    for (const c of [a,b,filteredReplay]) assert.deepEqual(c.data,[0,2,4].map(i=>live.data[i]))
     // libzstd is an independent test oracle; the server uses Blood's std.compress.zstd.
     for (const [i, frame] of live.data.entries()) {
       const result = spawnSync('zstd',['-dc','-D',dictionary],{input:frame})

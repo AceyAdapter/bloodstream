@@ -1,6 +1,6 @@
 # Firehose to Jetstream JSON
 
-These are historical measurements of the standalone converter. See the [Bloodstream server benchmark](../SERVERS.md) for the integrated service.
+These are historical measurements of the standalone converter. See the [captured-traffic comparison](TRAFFIC.md) for the integrated service.
 
 **The Blood converter emitted 326,511 v2 events/s, 4.55× the throughput of the upstream Go conversion path on this capture.** The test starts with binary relay frames in memory and ends with complete JSON lines in memory. It does not time a production Jetstream server.
 

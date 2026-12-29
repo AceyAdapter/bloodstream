@@ -2,10 +2,24 @@ namespace fanout
 
 priv const LINE_LIMIT: u64 = 1024 * 1024
 
+struct Frames {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: Vec<u64> = []
+}
+
+priv fn Frames.clear(mut frames: Frames) {
+    frames.bytes.clear()
+    frames.ends.clear()
+}
+
 struct Input {
     line: std.bytes.Bytes = std.bytes.Bytes.new()
-    batch: std.bytes.Bytes = std.bytes.Bytes.new()
-    shared: Vec<u64> = []
+    text: Frames = Frames {}
+    binary: Frames = Frames {}
+    selected: std.bytes.Bytes = std.bytes.Bytes.new()
+    heads: Vec<u64> = []
+    links: Vec<u64> = []
+    matches: Vec<u64> = []
     individual: Vec<u64> = []
     doc: std.json.Doc = std.json.Doc.new()
     dropping: bool = false
@@ -14,32 +28,71 @@ struct Input {
     slow: u64 = 0
 }
 
-priv fn Filters.full_text(f: Filters) -> bool {
-    !f.compressed && f.dids.is_empty() && f.kinds.is_empty() && f.exact.is_empty() && f.prefixes.is_empty()
-}
-
-// Client membership cannot change during a single stdin read. Healthy live
-// subscribers to the full text feed can share one framed batch. Other clients
-// keep their own queues, including anyone still sending a previous batch.
+// Membership is stable for one read. Group by the decoded fields (including
+// compression), never by a hash alone. Avoid a map for a homogeneous feed.
 priv fn Input.group(mut input: Input, clients: Vec<Client>) {
-    input.batch.clear()
-    input.shared.clear()
+    input.text.clear()
+    input.binary.clear()
+    input.matches.clear()
+    input.heads.clear()
+    input.links.clear()
     input.individual.clear()
+    let groups: Map<view Filters, u64> = Map.new()
     for i in 0..clients.len() {
+        input.links.push(clients.len())
         if !clients[i].open || clients[i].closing || clients[i].stalled || clients[i].filters.next != 0 { continue }
-        if clients[i].output.is_empty() && clients[i].filters.full_text() {
-            input.shared.push(i)
-        } else { input.individual.push(i) }
+        if !clients[i].output.is_empty() { input.individual.push(i); continue }
+        let f: view Filters = clients[i].filters
+        if input.heads.is_empty() { input.heads.push(i); continue }
+        let g: u64 = 0
+        if f != clients[input.heads[0]].filters {
+            if groups.lookup(f) is .Some(index) { g = index }
+            else {
+                groups.insert(f, input.heads.len())
+                input.heads.push(i)
+                continue
+            }
+        }
+        input.links[i] = input.heads[g]
+        input.heads[g] = i
     }
 }
 
-priv fn Input.publish_batch(input: Input, mut clients: Vec<Client>) needs { std.os.Libc } fails { std.os.Errno } {
-    if input.batch.is_empty() { return }
-    // A single read can finish one previous line and add at most 64 KiB
-    // of new lines. Even with frame headers the batch fits an empty queue.
-    let data = input.batch.view_of()
+// Store each frame at most once per wire format, plus one bit per group
+// per event (rounded to words). No payload buffer per distinct subscription.
+priv fn Input.stage(mut input: Input, clients: Vec<Client>, e: Event, payload: [u8], mut codec: Codec) fails { std.os.Errno } {
+    if input.heads.is_empty() { return }
+    let text = false
+    let binary = false
+    let word: u64 = 0
+    for g in 0..input.heads.len() {
+        let f = clients[input.heads[g]].filters
+        if f.matches(e) {
+            word |= 1u64 << (g % 64)
+            if f.compressed { binary = true } else { text = true }
+        }
+        if input.heads.len() > 1 && (g % 64 == 63 || g + 1 == input.heads.len()) {
+            input.matches.push(word)
+            word = 0
+        }
+    }
+    if text { append_frame(mut input.text.bytes, 0x81, payload) }
+    if binary {
+        codec.encode(payload)?
+        append_frame(mut input.binary.bytes, 0x82, codec.encoded.view_of())
+    }
+    if input.heads.len() > 1 {
+        input.text.ends.push(input.text.bytes.len())
+        input.binary.ends.push(input.binary.bytes.len())
+    }
+}
+
+priv fn send_group(mut clients: Vec<Client>, head: u64, links: Vec<u64>, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if data.is_empty() { return }
+    // A read can finish one previous line and add at most 64 KiB of new lines.
     if data.len() > QUEUE_LIMIT { fail invalid() }
-    for i in input.shared {
+    let i = head
+    while i < clients.len() {
         let n = try { std.os.send(clients[i].fd, data)? } catch {
             std.os.Errno { code } => {
                 if code != std.os.EAGAIN { clients[i].stalled = true }
@@ -47,6 +100,47 @@ priv fn Input.publish_batch(input: Input, mut clients: Vec<Client>) needs { std.
             }
         }
         if n < data.len() && !clients[i].stalled { clients[i].output.push_bytes(data[n..]) }
+        i = links[i]
+    }
+}
+
+// A single group already has exactly the frames it needs. For mixed groups
+// reuse one scratch buffer, copying only if there are gaps.
+priv fn Frames.select(frames: Frames, g: u64, count: u64, matches: Vec<u64>, mut selected: std.bytes.Bytes)
+    -> [u8] from { frames, selected } {
+    let data = frames.bytes.view_of()
+    if count == 1 || data.is_empty() { return data }
+    selected.clear()
+    let stride = (count + 63) / 64
+    let start: u64 = 0
+    let stop: u64 = 0
+    let at: u64 = 0
+    let mask = 1u64 << (g % 64)
+    for j in 0..frames.ends.len() {
+        let end = frames.ends[j]
+        if end != at && (matches[j * stride + g / 64] & mask) != 0 {
+            if stop != at {
+                if start < stop { selected.push_bytes(data[start..stop]) }
+                start = at
+            }
+            stop = end
+        }
+        at = end
+    }
+    if selected.is_empty() { return data[start..stop] }
+    selected.push_bytes(data[start..stop])
+    selected.view_of()
+}
+
+priv fn Input.publish_batch(mut input: Input, mut clients: Vec<Client>) needs { std.os.Libc } fails { std.os.Errno } {
+    for g in 0..input.heads.len() {
+        let head = input.heads[g]
+        let data = if clients[head].filters.compressed {
+            input.binary.select(g, input.heads.len(), input.matches, mut input.selected)
+        } else {
+            input.text.select(g, input.heads.len(), input.matches, mut input.selected)
+        }
+        send_group(mut clients, head, input.links, data)?
     }
 }
 
@@ -55,9 +149,9 @@ priv fn Input.deliver(mut input: Input, line: [u8], mut clients: Vec<Client>, v2
     try { input.doc.parse_bytes_into(line)? } catch { std.json.Bad { .. } => { return false } }
     let .Some(e) = event(input.doc.root(), v2) else { return false }
     if archive.enabled { archive.append(fd, line, input.doc)? }
-    let payload = if archive.enabled { archive.scratch.view_of() } else { line }
-    if !input.shared.is_empty() { append_frame(mut input.batch, 0x81, payload) }
+    let payload = if archive.enabled { archive.appended_payload() } else { line }
     codec.ready = false
+    input.stage(clients, e, payload, mut codec)?
     for i in input.individual {
         if !clients[i].stalled && clients[i].filters.matches(e) {
             clients[i].publish(mut codec, payload)?

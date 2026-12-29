@@ -16,10 +16,14 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 24
+      - name: Check benchmark reports and both captured-traffic suites
+        run: |
+          node server/summary.mjs benchmarks/{comparison-,shared,load-,bytes-,small-,verify-,sweep-,traffic-}*.json
+          node server/check-reports.mjs
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 libssl-dev zstd
+          sudo apt-get install -y clang-18 cmake libssl-dev zstd
           make toolchain dictionary
       - name: Install test clients
         run: |
@@ -29,5 +33,3 @@ jobs:
         env:
           BLOOD_CC: clang-18
         run: make test
-      - name: Check published server measurements
-        run: node server/summary.mjs benchmarks/{comparison-,shared,load-,bytes-,small-}*.json

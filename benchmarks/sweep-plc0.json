@@ -1,0 +1,62 @@
+{
+  "clients": 64,
+  "commits": 1000,
+  "server_cpus": "8,10,12,14",
+  "tick_hz": 100,
+  "node": "v24.19.0",
+  "client_workers": 1,
+  "clients_per_worker": 125,
+  "input_sha256": "d84939c4245c3a1449e185ec1c092b3892e4ee4cf4fec36827cffaf7476c4524",
+  "runs": [
+    {
+      "name": "bloodstream",
+      "plc_lookups": 64,
+      "deliveries": 64000,
+      "bytes": 36755712,
+      "seconds": 4.999573176,
+      "send_seconds": 4.9952195,
+      "deliveries_s": 12801,
+      "cpu_seconds": 1.23,
+      "avg_cores": 0.25,
+      "initial_rss_kib": 9760,
+      "peak_rss_kib": 11628,
+      "p50_ms": 3.848,
+      "p95_ms": 5.208,
+      "p99_ms": 6.183
+    },
+    {
+      "name": "bloodstream",
+      "plc_lookups": 64,
+      "deliveries": 64000,
+      "bytes": 36755712,
+      "seconds": 5.00049912,
+      "send_seconds": 4.99532679,
+      "deliveries_s": 12799,
+      "cpu_seconds": 1.29,
+      "avg_cores": 0.26,
+      "initial_rss_kib": 9916,
+      "peak_rss_kib": 11528,
+      "p50_ms": 4.021,
+      "p95_ms": 5.509,
+      "p99_ms": 6.322
+    },
+    {
+      "name": "bloodstream",
+      "plc_lookups": 64,
+      "deliveries": 64000,
+      "bytes": 36755712,
+      "seconds": 4.999940038,
+      "send_seconds": 4.99436216,
+      "deliveries_s": 12800,
+      "cpu_seconds": 1.38,
+      "avg_cores": 0.28,
+      "initial_rss_kib": 9716,
+      "peak_rss_kib": 11584,
+      "p50_ms": 4.113,
+      "p95_ms": 5.338,
+      "p99_ms": 5.828
+    }
+  ],
+  "target_commits_s": 200,
+  "bloodstream_sha256": "ced29467c9f4767e3552caa488699c60070765b61032ef7ebe4144f691db349f"
+}

@@ -1,4 +1,4 @@
 Workspace {
-    members: ["app", "pkg/cbor", "server/app", "ingest/client", "pkg/http", "pkg/tls", "pkg/tls/io", "pkg/html", "pkg/verify", "pkg/schedule"]
+    members: ["app", "pkg/cbor", "server/app", "ingest/client", "pkg/http", "pkg/tls", "pkg/tls/io", "pkg/html", "pkg/verify", "pkg/schedule", "pkg/secp256k1"]
     toolchain: "0.0.26"
 }

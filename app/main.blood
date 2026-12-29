@@ -137,7 +137,7 @@ priv fn measure_events(data: [u8], collection: str, legacy: bool)
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, std.os.Libc, fanout.Poll, http.DnsLookup, Crypto } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, fanout.Poll, http.DnsLookup, Crypto, secp256k1.Native } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "fanout" {
             let opts: Vec<str> = []

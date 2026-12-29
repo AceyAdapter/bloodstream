@@ -1,0 +1,37 @@
+{
+  "input_sha256": "ef5517dffab78a53778bef33284766f55236404df7253bed3f3b5f1d73bdfeba",
+  "copies": 3,
+  "bloodstream_sha256": "9395dfced5acc41c2e0b2044d173e04b993eb8f2ded2fcae1b9c35742058feef",
+  "per_reader": {
+    "all": 15165,
+    "posts": 1467,
+    "graph": 1476,
+    "compressed": 15165,
+    "replay": 15165
+  },
+  "readers_per_group": 4,
+  "paused": 4,
+  "runs": [
+    {
+      "deliveries": 193752,
+      "bytes": 118361552,
+      "seconds": 1.856988381,
+      "deliveries_s": 104337,
+      "evicted": 4
+    },
+    {
+      "deliveries": 193752,
+      "bytes": 118361552,
+      "seconds": 1.919436692,
+      "deliveries_s": 100942,
+      "evicted": 4
+    },
+    {
+      "deliveries": 193752,
+      "bytes": 118361552,
+      "seconds": 1.9235297650000003,
+      "deliveries_s": 100727,
+      "evicted": 4
+    }
+  ]
+}

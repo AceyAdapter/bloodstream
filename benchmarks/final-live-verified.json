@@ -1,0 +1,12 @@
+{
+  "started_utc": "2026-12-29T06:13:53.539Z",
+  "bloodstream_sha256": "4f487cae6f384131fa584208560f80b699000f6da82e30619f9cdf4036ab587e",
+  "reconnect_attempts": 0,
+  "clients": 64,
+  "requested_frames": 30,
+  "verified": true,
+  "events": 30,
+  "deliveries": 1920,
+  "wall_s": 1.2402302340000002,
+  "all_match_archive": true
+}

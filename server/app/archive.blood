@@ -97,29 +97,35 @@ fn Archive.append(mut a: Archive, fd: std.os.Fd, line: [u8], doc: std.json.Doc)
     if !(old.as_u64() is .Some(_)) { fail invalid() }
     let seq = a.offsets.len() + 1
     let buf = std.mem.replace(mut a.scratch, std.bytes.Bytes.new())
-    buf.clear()
+    // Reserve the header in the same reusable buffer as the JSON. Only
+    // the middle slice is sent to subscribers, after the batch is synced.
+    buf.resize(16, 0)
     buf.push_str("{\"$$type\":\"message\",\"payload\":{\"$$type\":")
     buf.push_bytes(tag.raw_bytes())
     buf.push_str(",\"did\":")
     buf.push_bytes(did.raw_bytes())
     buf.push_str(",\"seq\":")
-    let skip = buf.len() + old.raw_bytes().len()
-    if skip >= line.len() || line[skip] != 44 || !std.bytes.eq(line[..buf.len()], buf.view_of())
-        || !std.bytes.eq(line[buf.len()..skip], old.raw_bytes()) { fail invalid() }
+    let prefix = buf.len() - 16
+    let skip = prefix + old.raw_bytes().len()
+    if skip >= line.len() || line[skip] != 44 || !std.bytes.eq(line[..prefix], buf.view_of()[16..])
+        || !std.bytes.eq(line[prefix..skip], old.raw_bytes()) { fail invalid() }
     buf.push_u64(seq)
     buf.push_bytes(line[skip..])
-    let n = buf.len()
+    let n = buf.len() - 16
     if n > LINE_LIMIT { fail invalid() }
-    let header = std.bytes.Bytes.with_capacity(16)
-    header.push_u32_be(n.to_u32())
-    header.push_u32_be((4294967295u64 - n).to_u32())
-    header.push_u64_be(seq)
-    std.os.write_all(fd, header.view_of())?
+    buf.put_u32_be(0, n.to_u32())
+    buf.put_u32_be(4, (4294967295u64 - n).to_u32())
+    buf.put_u64_be(8, seq)
+    let checksum = std.crypto.sha256(buf.view_of()[16..])
+    buf.push_bytes(checksum)
     std.os.write_all(fd, buf.view_of())?
-    std.os.write_all(fd, std.crypto.sha256(buf.view_of()))?
     a.offsets.push(a.end)
     a.end += n + 48
     a.scratch = move buf
+}
+
+fn Archive.appended_payload(a: Archive) -> [u8] from { a } {
+    a.scratch.view_of()[16..a.scratch.len() - 32]
 }
 
 fn Archive.pump(mut a: Archive, fd: std.os.Fd, mut c: Client, mut codec: Codec, mut doc: std.json.Doc)

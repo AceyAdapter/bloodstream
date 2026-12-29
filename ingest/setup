@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-for name in http tls schedule html verify; do
-    if [[ -e pkg/$name ]]; then echo "pkg/$name exists" >&2; exit 1; fi
+packages=(http tls schedule html verify secp256k1)
+missing=()
+for name in "${packages[@]}"; do
+    if [[ -f pkg/$name/package.blood ]]; then continue; fi
+    if [[ -e pkg/$name ]]; then echo "Incomplete package: pkg/$name" >&2; exit 1; fi
+    missing+=("blood-0.0.26/pkg/$name")
 done
+if ((${#missing[@]} == 0)); then exit 0; fi
 stage=$(mktemp -d .blood-deps.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 curl -fsSL https://codeload.github.com/anomalyco/blood/tar.gz/refs/tags/v0.0.26 -o "$stage/blood.tar.gz"
 echo "9f8c3d6cc20dab58c10172449c97c37328db9f6a08522da2ee43ab48b96d862b  $stage/blood.tar.gz" | sha256sum -c -
-tar xf "$stage/blood.tar.gz" -C "$stage" --strip-components=1 blood-0.0.26/pkg/{http,tls,html,schedule,verify} blood-0.0.26/LICENSE
+tar xf "$stage/blood.tar.gz" -C "$stage" --strip-components=1 "${missing[@]}" blood-0.0.26/LICENSE
 mv "$stage/LICENSE" pkg/BLOOD-LICENSE
 mv "$stage"/pkg/* pkg/

@@ -11,7 +11,12 @@ target/
 *.key
 *.env
 .env.*
-did:plc:*
+did:web:*
+*did:plc:*
+/keys/
+key-run-*/
+live-*/
+mixed-*/
 sim/
 trial-*/
 *.bstream
@@ -19,6 +24,7 @@ trial-*/
 .blood-deps.*/
 ingest/pkg/
 pkg/http/
+pkg/secp256k1/
 pkg/tls/
 pkg/verify/
 pkg/html/

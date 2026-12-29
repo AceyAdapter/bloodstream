@@ -1,0 +1,10 @@
+{
+  "started_utc": "2026-12-29T05:30:29.244Z",
+  "clients": 64,
+  "requested_frames": 30,
+  "verified": true,
+  "events": 31,
+  "deliveries": 1984,
+  "wall_s": 5.6659312680000005,
+  "all_match_archive": true
+}

@@ -18,8 +18,7 @@ fn Codec.init(mut codec: Codec, path: str) needs { std.os.Libc } fails { std.os.
     codec.encoder = std.compress.zstd.Encoder.with_dict(std.compress.zstd.EncodeOptions.small(), dict)
 }
 
-fn Client.publish(mut c: Client, mut codec: Codec, line: [u8]) fails { std.os.Errno } {
-    if !c.filters.compressed { c.frame(0x81, line); return }
+fn Codec.encode(mut codec: Codec, line: [u8]) fails { std.os.Errno } {
     if !codec.ready {
         codec.encoded.clear()
         codec.encoder.reset()
@@ -27,5 +26,10 @@ fn Client.publish(mut c: Client, mut codec: Codec, line: [u8]) fails { std.os.Er
         codec.encoder.finish_reuse(mut codec.encoded) ?? fail invalid()
         codec.ready = true
     }
+}
+
+fn Client.publish(mut c: Client, mut codec: Codec, line: [u8]) fails { std.os.Errno } {
+    if !c.filters.compressed { c.frame(0x81, line); return }
+    codec.encode(line)?
     c.frame(0x82, codec.encoded.view_of())
 }
