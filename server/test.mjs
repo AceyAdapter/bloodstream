@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, appendFileSync, readFileSync, writeFileSync, rmSync, existsSync, symlinkSync, statSync } from 'node:fs'
+import { mkdtempSync, appendFileSync, readFileSync, writeFileSync, rmSync, existsSync, symlinkSync, statSync, openSync, closeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { connect } from 'node:net'
 import { test } from 'node:test'
 import WebSocket from 'ws'
+import { readJournal } from './archive-check.mjs'
 
 const xrpc = '/xrpc/network.bsky.jetstream.subscribeEvents'
 const alice = 'did:plc:alice'
@@ -21,6 +22,11 @@ async function server(t, ...args) {
   const done = once(child, 'close')
   let log = ''
   child.stderr.setEncoding('utf8').on('data', part => { log += part })
+  if (args.includes('--verified-source') || args.includes('--new-verified-source')) {
+    // Stand in for the verifier accepting the tiny fixture's restored heads.
+    child.stdout.resume()
+    child.stdin.write(Buffer.of(1))
+  }
   while (!log.includes('ws://') && child.exitCode === null) await once(child.stderr, 'data')
   const url = log.split('\n').find(s=>s.startsWith('ws://')) ?? ''
   assert.match(url, /^ws:\/\/127\.0\.0\.1:\d+\//)
@@ -279,6 +285,145 @@ function row(seq, collection = post, extra = '') {
     did: alice,seq,collection,operation:'create',record:{seq:999,text:extra}}})
 }
 
+const boundary = Date.UTC(2024, 1, 29) * 1000 + 123456
+const stamp = us => new Date(Math.floor(us/1000)).toISOString().slice(0,-1) + String(us%1000).padStart(3,'0') + 'Z'
+
+function witnessed(seq, witnessedAt, collection = post, rev = '3lzzzzzzzzzza') {
+  // Both decoys would start replay too early.
+  const time = '2025-01-01T00:00:00.000000Z'
+  return JSON.stringify({$type:'message',payload:{$type:'network.bsky.jetstream.subscribeEvents#commit',
+    did:alice,seq,time,witnessedAt,rev,collection,operation:'create',record:{witnessedAt:time}}})
+}
+
+test('timestamp cursor finds the first inclusive witness across ties, regressions and restart', {timeout:10000}, async t => {
+  const opts = ['--v2','--archive',history(t)]
+  const first = await server(t,...opts)
+  const rows = Array.from({length:270}, (_,i) => witnessed(i+1, stamp(boundary-1)))
+  const threshold = 1_000_000_000_000_000
+  for (const [i,value] of [undefined,null,boundary,'2024-02-30T00:00:00Z',stamp(threshold-1),stamp(threshold)].entries()) {
+    rows[i] = witnessed(i+1,value)
+  }
+  // The next whole block after the tie is older. A binary search over
+  // unsorted block maxima or only the final row of each block can miss it.
+  rows[63] = witnessed(64,stamp(boundary),like)
+  rows[64] = witnessed(65,stamp(boundary),like)
+  rows[65] = witnessed(66,undefined)
+  rows[239] = witnessed(240,stamp(boundary))
+  rows[254] = witnessed(255,'2024-02-29T01:00:00.123457999+01:00')
+  rows[267] = witnessed(268,stamp(boundary+4))
+  await first.finish(rows.join('\n'))
+
+  const s = await server(t,...opts)
+  const readers = []
+  for (const [cursor,start] of [[0,1],[threshold,6],[boundary-1,7],[boundary,64],
+    [boundary+1,255],[boundary+2,268],[boundary+4,268],[rows.length+1,271],['9223372036854775807',271]]) {
+    readers.push([await subscribe(t,`${s.url}?cursor=${cursor}`),start])
+  }
+  const selected = await subscribe(t,`${s.url}?collections=${post}&cursor=${boundary}&kinds=commit&dids=${alice}`)
+  const ahead = await subscribe(t,`${s.url}?cursor=${boundary+5}`)
+  rows.push(witnessed(271,undefined))
+  await s.finish(rows.at(-1))
+  for (const [c,start] of [...readers,[selected,66],[ahead,272]]) {
+    assert.equal((await c.closed)[0],1000)
+    assert.deepEqual(c.messages,rows.slice(start-1))
+  }
+})
+
+test('timestamp cursor waits at an empty or delayed tip, unlocks before filters and joins live delivery',
+  {timeout:8000}, async t => {
+    const s = await server(t,'--v2','--archive',history(t))
+    const url = `${s.url}?cursor=${boundary}`
+    const all = await subscribe(t,s.url)
+    const early = await subscribe(t,url)
+    const selected = await subscribe(t,url+`&collections=${post}`)
+    const rows = [witnessed(1,stamp(boundary-1)),witnessed(2,undefined),
+      witnessed(3,stamp(boundary),like),witnessed(4,stamp(boundary-20)),witnessed(5,null)]
+    const observed = once(all.ws,'message')
+    s.stdin.write(rows[0]+'\n')
+    await observed
+    const delayed = await subscribe(t,url)
+    const reached = once(selected.ws,'message')
+    s.stdin.write(rows.slice(1,4).join('\n')+'\n')
+    await reached
+    const replay = await subscribe(t,url)
+    await s.finish(rows[4])
+    for (const [c,start] of [[all,1],[early,3],[delayed,3],[replay,3],[selected,4]]) {
+      assert.equal((await c.closed)[0],1000)
+      assert.deepEqual(c.messages,rows.slice(start-1))
+    }
+  })
+
+test('timestamp cursor recognizes a control event beyond the nanosecond clock range', {timeout:8000}, async t => {
+  const opts = ['--v2','--archive',history(t)]
+  const first = await server(t,...opts)
+  const rows = [witnessed(1,'0000-01-01T00:00:00.000000Z'),witnessed(2,'2300-02-29T00:00:00Z'),
+    JSON.stringify({$type:'message',payload:{$type:'network.bsky.jetstream.subscribeEvents#identity',
+      did:bob,seq:3,witnessedAt:'9999-12-31T23:59:59.999999Z',identity:{}}}),
+    witnessed(4,stamp(boundary-1))]
+  await first.finish(rows.join('\n'))
+  const s = await server(t,...opts)
+  const url = `${s.url}?cursor=${boundary}`
+  const all = await subscribe(t,url)
+  const selected = await subscribe(t,url+`&kinds=commit&dids=${alice}`)
+  await s.finish()
+  await Promise.all([all.closed,selected.closed])
+  assert.deepEqual(all.messages,rows.slice(2))
+  assert.deepEqual(selected.messages,rows.slice(3))
+})
+
+test('timestamp cursor rejects malformed, repeated and overflowing cursors before upgrade', {timeout:8000}, async t => {
+  const s = await server(t,'--v2','--archive',history(t))
+  for (const value of ['', '-1', '1e15', '2', '999999999999999', '9223372036854775808', '18446744073709551616',
+    `${boundary}&cursor=0`, `1&cursor=${boundary}`, `9223372036854775807&cursor=${boundary}`]) {
+    const ws = new WebSocket(`${s.url}?cursor=${value}`)
+    assert.match((await once(ws,'error'))[0].message,/response: 400/)
+  }
+  await s.finish()
+  for (const opts of [[],['--v2']]) {
+    const live = await server(t,...opts)
+    const ws = new WebSocket(`${live.url}?cursor=${boundary}`)
+    assert.match((await once(ws,'error'))[0].message,/response: 400/)
+    await live.finish()
+  }
+})
+
+test('timestamp cursor on BLDSTRM3 follows local rows across empty and multi-row transactions', {timeout:8000}, async t => {
+  const file = history(t)
+  const source = 'ws://127.0.0.1:1/xrpc/com.atproto.sync.subscribeRepos'
+  const opts = ['--v2','--archive',file]
+  const rows = []
+  // Construct the verifier pipe protocol locally. Each relay frame has
+  // one head update, and each operation within it shares the same witness.
+  function packet(position,count,us) {
+    const rev = `3lzzzzzzzzzz${'abcde'[position-100]}`
+    const header = Buffer.alloc(21)
+    const head = Buffer.concat([Buffer.from(alice+rev),Buffer.alloc(72)])
+    const start = rows.length
+    for (let i=0; i<count; i++) rows.push(witnessed(rows.length+1,stamp(us),post,rev))
+    const lines = Buffer.from(rows.slice(start).map(line => line+'\n').join(''))
+    header.writeUInt32BE(header.length+head.length+lines.length)
+    header.writeUInt32BE(17+head.length,4)
+    header.writeBigUInt64BE(BigInt(position),8)
+    header.writeUInt32BE(count,16)
+    header[20] = 1
+    return Buffer.concat([header,head,lines])
+  }
+  const s = await server(t,...opts,'--new-verified-source',source)
+  const waiting = await subscribe(t,`${s.url}?cursor=${boundary}`)
+  await s.finish(Buffer.concat([packet(100,0),packet(101,63,boundary-1),packet(102,2,boundary),packet(103,1,boundary-2)]))
+  assert.equal((await waiting.closed)[0],1000)
+  assert.deepEqual(waiting.messages,rows.slice(63))
+  const resumed = await server(t,...opts,'--verified-source',source)
+  const replay = await subscribe(t,`${resumed.url}?cursor=${boundary}`)
+  const tail = await subscribe(t,`${resumed.url}?cursor=${boundary+1}`)
+  await resumed.finish(packet(104,1,boundary+1))
+  assert.equal((await replay.closed)[0],1000)
+  assert.equal((await tail.closed)[0],1000)
+  assert.deepEqual(replay.messages,rows.slice(63))
+  assert.deepEqual(tail.messages,[rows.at(-1)])
+  assert.deepEqual(readJournal(file,source).flatMap(tx=>tx.events.map(e=>e.row.toString())),rows)
+})
+
 test('shared live batches preserve order alongside filtered and temporarily paused readers', {timeout:15000}, async t => {
   const s = await server(t, '--v2', '--archive', history(t))
   const a = await subscribe(t, s.url)
@@ -349,6 +494,39 @@ test('exclusive archive, torn tail, replay across restart, inclusive filter and 
   assert.deepEqual(readFileSync(file),buf)
 })
 
+test('batched and direct archive writes preserve deep records and the valid prefix on bad input', {timeout:10000}, async t => {
+  const file=history(t)
+  const opts=['--v2','--archive',file]
+  const leaf=Array.from({length:126}).reduce(v=>[v],{$bytes:'AQ'})
+  const input=[row(1),row(2,post,leaf),row(3,post,'x'.repeat(65536)),row(4),row(5)]
+  const failed=spawnSync('./target/fanout',[...opts,'--port','0'],{
+    cwd:import.meta.dirname,input:input.join('\n')+'\n{invalid}\n'+row(6)+'\n',timeout:3000
+  })
+  assert.equal(failed.status,1,failed.stderr.toString())
+  const resumed=await server(t,...opts)
+  const reader=await subscribe(t,resumed.url+'?cursor=1')
+  await resumed.finish(row(1))
+  await reader.closed
+  assert.deepEqual(reader.messages,[...input,row(6)])
+  // Valid JSON can still have a missing or misplaced envelope sequence.
+  // A regular file delivers both lines in one read, deterministically.
+  const source=join(dirname(file),'lines')
+  for(const invalid of [' '+row(8),row(8).replace('"seq":8,','')]) {
+    const target=history(t)
+    writeFileSync(source,row(1)+'\n'+invalid+'\n')
+    const fd=openSync(source,'r')
+    try {
+      const error=spawnSync('./target/fanout',['--v2','--archive',target,'--port','0'],{
+        cwd:import.meta.dirname,stdio:[fd,'pipe','pipe'],timeout:3000
+      })
+      assert.equal(error.status,1,error.stderr.toString())
+      const saved=readFileSync(target)
+      assert.equal(saved.length,8+48+Buffer.byteLength(row(1)))
+      assert.equal(saved.subarray(24,-32).toString(),row(1))
+    } finally { closeSync(fd) }
+  }
+})
+
 test('relative archive creation, private permissions and unsafe path rejection', t => {
   const file = history(t)
   const run = path => spawnSync(join(import.meta.dirname,'target/fanout'),
@@ -416,16 +594,19 @@ test('dictionary download, unknown ID rejection, independent Zstd decode for liv
     const a = await binary(posts)
     const text = await subscribe(t, `${s.url}?collections=${post}`)
     const b = await binary(posts)
-    s.stdin.write(row(100,post,'hello'.repeat(1000))+'\n')
+    const first = JSON.parse(row(100,post,'hello'.repeat(1000)))
+    first.payload.witnessedAt = stamp(boundary)
+    s.stdin.write(JSON.stringify(first)+'\n')
     await once(all.ws,'message')
     const replay = await binary(query+'&cursor=1')
     const filteredReplay = await binary(posts+'&cursor=1')
+    const timestampReplay = await binary(posts+`&cursor=${boundary}`)
     await s.finish([row(101,like),row(102),row(103,like),row(104)].join('\n')+'\n')
-    await Promise.all([all,live,replay,a,b,text,filteredReplay].map(c=>c.closed))
+    await Promise.all([all,live,replay,a,b,text,filteredReplay,timestampReplay].map(c=>c.closed))
     assert.deepEqual(live.data,replay.data)
     assert.equal(live.data.length,5)
     assert.deepEqual(text.messages,[0,2,4].map(i=>all.messages[i]))
-    for (const c of [a,b,filteredReplay]) assert.deepEqual(c.data,[0,2,4].map(i=>live.data[i]))
+    for (const c of [a,b,filteredReplay,timestampReplay]) assert.deepEqual(c.data,[0,2,4].map(i=>live.data[i]))
     // libzstd is an independent test oracle; the server uses Blood's std.compress.zstd.
     for (const [i, frame] of live.data.entries()) {
       const result = spawnSync('zstd',['-dc','-D',dictionary],{input:frame})

@@ -1,0 +1,211 @@
+namespace sieve
+
+// No implicit network fallback. A backfill either reads both inputs from
+// disk or explicitly resolves the DID and fetches a complete repository.
+priv struct BackfillOptions {
+    did: str
+    car: str = ""
+    document: str = ""
+    expected: str = ""
+    port: u64 = 0
+    fetch: bool = false
+}
+
+const BACKFILL_USAGE: str = "bloodstream backfill DID (--car FILE --document FILE | --fetch | --local PORT) [--expect-commit CID]"
+
+priv fn backfill_options(args: [str]) -> Option<BackfillOptions> {
+    if args.len() < 3 { return .None }
+    validate_did(args[1]) ?? return .None
+    let opts = BackfillOptions { did: args[1].clone() }
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--fetch" && !opts.fetch {
+            opts.fetch = true
+            continue
+        }
+        if i == args.len() || args[i].is_empty() || args[i].starts_with("--") { return .None }
+        if flag == "--car" && opts.car.is_empty() { opts.car = args[i].clone() }
+        else if flag == "--document" && opts.document.is_empty() { opts.document = args[i].clone() }
+        else if flag == "--local" && opts.port == 0 {
+            opts.port = std.num.parse_u64(args[i]) ?? return .None
+            if opts.port == 0 || opts.port > 65535 { return .None }
+        } else if flag == "--expect-commit" && opts.expected.is_empty() {
+            if args[i].len() != 59 || !args[i].starts_with("bafyrei") { return .None }
+            for c in std.bytes.of_str(args[i]).view_of() {
+                if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') { return .None }
+            }
+            opts.expected = args[i].clone()
+        } else { return .None }
+        i += 1
+    }
+    if opts.fetch && opts.port != 0 { return .None }
+    let network = opts.fetch || opts.port != 0
+    if network != opts.car.is_empty() || network != opts.document.is_empty() { return .None }
+    .Some(move opts)
+}
+
+priv fn snapshot_file(path: str, limit: u64) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+    defer std.os.close_quiet(move fd)
+    let meta = std.sys.stat_meta(fd.fstat()?)
+    if !(meta.kind is .File) || meta.len == 0 || meta.len > limit { fail std.os.Errno { code: std.os.EINVAL } }
+    let result = Vec.zeroed_u8(meta.len)
+    let at: u64 = 0
+    while at < meta.len {
+        let size = fd.read(mut result[at..])?
+        if size == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        at += size
+    }
+    let extra = [0u8; 1]
+    if fd.read(mut extra)? != 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    move result
+}
+
+// A PDS declaration alone is sufficient for the ordinary verifier. Before
+// dialing, additionally require an unambiguous service and forbid redirects.
+// The loopback fixture always serves both endpoints on the specified port.
+priv fn repository_url(did: str, document: [u8], port: u64) -> str fails { cbor.Error } {
+    validate_did(did)?
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(document) ?? fail bad(13)
+    if !unique_fields(doc.root()) || value(doc.root(), "id") != did { fail bad(14) }
+    let .Some(services) = doc.root().get("service") else { fail bad(90) }
+    if !services.is_array() { fail bad(90) }
+    let iter = services.elems()
+    let origin = ""
+    while iter.next(services) is .Some(item) {
+        if !unique_fields(item) { fail bad(90) }
+        let id = value(item, "id")
+        if id != "#atproto_pds" && id != "${did}#atproto_pds" { continue }
+        if !origin.is_empty() || value(item, "type") != "AtprotoPersonalDataServer" { fail bad(90) }
+        origin = value(item, "serviceEndpoint")
+        if !pds_origin(origin, port != 0) { fail bad(90) }
+    }
+    if origin.is_empty() || port > 65535 { fail bad(90) }
+    if port != 0 { origin = "http://127.0.0.1:$port" }
+    else if origin.ends_with("/") { origin = std.text.strip_suffix(origin, "/") ?? fail bad(90) }
+    // The accepted PLC and domain-only web DIDs contain no URL delimiters
+    // except colons, which are safe inside a query value.
+    "${origin}/xrpc/com.atproto.sync.getRepo?did=$did"
+}
+
+priv fn fetch_repository(did: str, document: [u8], port: u64) -> Vec<u8>
+    needs { http.Client } fails { cbor.Error } {
+    let url = repository_url(did, document, port)?
+    let req = http.ClientRequest.get(url).with_max_response_bytes(MAX_SNAPSHOT_BYTES)
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, idle_ms: 10000, total_ms: 30000 })
+    let response = http.Client.execute(req) ?? fail bad(101)
+    if response.status != 200 { fail bad(102) }
+    response.body
+}
+
+// Filtered readers may never see the sync marker. Mark every replacement
+// row, outside the record, so they can distinguish it from a new edit.
+// Both inputs use our canonical v2 envelope, ending in two braces and LF.
+priv fn mark_backfill(mut out: std.bytes.Bytes, start: u64, index: u64, records: u64) fails { cbor.Error } {
+    if out.len() - start < 3 || !std.bytes.eq(out.view_of()[out.len() - 3..], b"}}\n") { fail bad(106) }
+    out.truncate(out.len() - 3)
+    out.push_str(",\"bloodstreamBackfill\":{\"index\":")
+    out.push_u64(index)
+    out.push_str(",\"records\":")
+    out.push_u64(records)
+    out.push_str("}}}\n")
+    if out.len() - start > fanout.LINE_LIMIT + 1 { fail bad(106) }
+}
+
+priv fn append_repair(mut out: std.bytes.Bytes, rows: [u8], count: u64) fails { cbor.Error } {
+    if count >= fanout.MAX_REPAIR_EVENTS || out.len() + rows.len() > fanout.MAX_FRAME_OUTPUT { fail bad(106) }
+    mark_backfill(mut out, 0, 0, count)?
+    let at: u64 = 0
+    for i in 0..count {
+        let end = std.bytes.find_byte(rows, at, rows.len(), 10)
+        if end == rows.len() { fail bad(106) }
+        let start = out.len()
+        out.push_bytes(rows[at..end + 1])
+        mark_backfill(mut out, start, i + 1, count)?
+        at = end + 1
+    }
+    if at != rows.len() || out.len() + (count + 1) * 48 > fanout.MAX_FRAME_OUTPUT { fail bad(106) }
+}
+
+test "repository export URLs use a unique service, fixed route, bounded response and no redirect" {
+    let did = "did:web:alice.example.org"
+    let item = "{\"id\":\"${did}#atproto_pds\",\"type\":\"AtprotoPersonalDataServer\",\"serviceEndpoint\":\"https://pds.example.org:8443/\"}"
+    let doc = "{\"id\":\"$did\",\"service\":[$item]}"
+    let url = "https://pds.example.org:8443/xrpc/com.atproto.sync.getRepo?did=$did"
+    assert repository_url(did, doc, 0)? == url
+    assert repository_url(did, doc, 1234)? == "http://127.0.0.1:1234/xrpc/com.atproto.sync.getRepo?did=$did"
+    assert (try repository_url(did, "{\"id\":\"$did\",\"service\":[$item,$item]}", 0)) is .Err
+    assert (try repository_url("did:web:bob.example.org", doc, 0)) is .Err
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(.Get, .Url { url: url.clone() }, 302, "")
+        assert (try fetch_repository(did, doc, 0)) is .Err
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1 && reqs[0].url == url
+        assert reqs[0].max_response_bytes == MAX_SNAPSHOT_BYTES && reqs[0].timeout.total_ms == 30000
+    }
+}
+
+priv fn load_snapshot(opts: BackfillOptions, ctx: secp256k1.Context, mut stage: str) -> Snapshot
+    needs { std.os.Libc, http.Client, std.sys.Clock, Crypto, secp256k1.Native } fails { cbor.Error } {
+    let local = opts.port != 0
+    let doc: Vec<u8> = []
+    let car: Vec<u8> = []
+    if opts.fetch || local {
+        stage = "resolving the DID"
+        doc = fetch_document(opts.did, opts.port)?
+        let _ = parse_document(ctx, opts.did, doc.view_of(), local)?
+        stage = "fetching the repository"
+        car = fetch_repository(opts.did, doc.view_of(), opts.port)?
+    } else {
+        stage = "reading the DID document"
+        doc = snapshot_file(opts.document, 65536) ?? fail bad(103)
+        stage = "reading the repository CAR"
+        car = snapshot_file(opts.car, MAX_SNAPSHOT_BYTES) ?? fail bad(104)
+    }
+    stage = "verifying the signed repository"
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let time = relay_time(stamp, false, true)?
+    verified_snapshot(ctx, opts.did, car.view_of(), doc.view_of(), local, time, 0)?
+}
+
+fn backfill(args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Random,
+        std.tasks.Tasks, http.HostLookup, Crypto, secp256k1.Native } fails { std.sys.IoError } {
+    if args.len() == 2 && args[1] == "--help" {
+        std.sys.Stdio.eprintln("usage: $BACKFILL_USAGE")
+        std.sys.Stdio.eprintln("  Read a full repository and trusted DID document offline, or request both via --fetch.")
+        std.sys.Stdio.eprintln("  --local uses a loopback fixture. Output: current records as v2 JSON lines; summary on stderr.")
+        return 0
+    }
+    let .Some(opts) = backfill_options(args) else {
+        std.sys.Stdio.eprintln("usage: $BACKFILL_USAGE")
+        return 2
+    }
+    let ctx = secp256k1.Context.open() ?? return 1
+    defer ctx.close()
+    let local = opts.port != 0
+    let stage = "initializing the reader"
+    let snapshot = try {
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: local, allow_private_ips: local }) } {
+            load_snapshot(opts, ctx, mut stage)?
+        }
+    } catch {
+        cbor.Error { at, fault } => {
+            std.sys.Stdio.eprintln("bloodstream: backfill failed while ${stage}: $fault at $at")
+            return 1
+        }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(59)
+    append_cid(mut bytes, snapshot.head.commit.view_of())
+    let cid = std.bytes.to_str(bytes.view_of()) ?? return 1
+    if !opts.expected.is_empty() && opts.expected != cid {
+        std.sys.Stdio.eprintln("bloodstream: repository head differs from --expect-commit")
+        return 1
+    }
+    std.sys.Stdio.write_out(snapshot.rows.view_of())?
+    std.sys.Stdio.eprintln("{\"records\":${snapshot.count},\"rev\":\"${snapshot.head.rev}\",\"commit\":\"$cid\",\"signatures_checked\":true}")
+    0
+}

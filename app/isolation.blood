@@ -1,0 +1,244 @@
+namespace sieve
+
+// Targets are untrusted routing information, never verified heads. A newer
+// frame supersedes an outstanding request; an identity or account change
+// invalidates the request even if the target commit did not change.
+struct RepairTarget {
+    seq: u64
+    rev: str
+    commit: Vec<u8>
+    epoch: u64
+    conflict: bool = false
+    attempts: u64 = 0
+    retry_at: u64 = 0
+}
+
+struct Isolation {
+    enabled: bool = false
+    automatic: bool = false
+    limit: u64 = 4096
+    targets: Map<str, RepairTarget> = Map.new()
+    order: Vec<str> = []
+    next: u64 = 0
+    check_at: u64 = 0
+}
+
+fn repair_target(seq: u64, rev: [u8], commit: [u8]) -> RepairTarget fails { cbor.Error } {
+    if !valid_rev(rev) || commit.len() != 36 || !std.bytes.starts_with(commit, b"\x01\x71\x12\x20") { fail bad(107) }
+    RepairTarget { seq, epoch: seq, rev: std.bytes.to_str(rev) ?? fail bad(107), commit: commit.to_vec() }
+}
+
+fn Isolation.record(mut q: Isolation, did: str, target: RepairTarget) fails { cbor.Error } {
+    if q.targets.lookup(did) is .Some(old) {
+        if target.rev < old.rev { return }
+        if target.rev == old.rev {
+            if old.commit != target.commit {
+                old.conflict = true
+                old.epoch = target.seq
+                q.targets.insert(did.clone(), old)
+            }
+            return
+        }
+    } else {
+        if q.targets.len() >= q.limit { fail bad(108) }
+        if q.automatic { q.order.push(did.clone()) }
+    }
+    q.targets.insert(did.clone(), target.clone())
+    q.check_at = 0
+}
+
+fn Isolation.complete(mut q: Isolation, did: str) {
+    let _ = q.targets.remove(did)
+    for i in 0..q.order.len() {
+        if q.order[i] == did {
+            let _ = q.order.try_remove(i)
+            break
+        }
+    }
+}
+
+fn Isolation.invalidate(mut q: Isolation, did: str, seq: u64) {
+    let .Some(target) = q.targets.lookup(did) else { return }
+    target.epoch = seq
+    target.attempts = 0
+    target.retry_at = 0
+    q.targets.insert(did.clone(), target)
+    q.check_at = 0
+}
+
+// Never turn a malformed frame, unrecognized control, stream-level failure
+// or unexpected reconnect cursor into an accepted relay position.
+priv fn rejected_target(frame: [u8], mut d: cbor.Doc) -> (str, RepairTarget) fails { cbor.Error } {
+    d.parse_into(frame, cbor.Options { allow_trailing: true, allow_indefinite: false, reject_duplicate_keys: true, require_canonical: true })?
+    let .Some(op) = d.get_text(d.root(), frame, "op") else { fail bad(49) }
+    if d.as_i64(op) != .Some(1) { fail bad(49) }
+    let kind = text_field(d, d.root(), frame, "t")?
+    let sync = std.bytes.eq(kind, b"#sync")
+    if !sync && !std.bytes.eq(kind, b"#commit") { fail bad(49) }
+    let body = frame[d.consumed_bytes()..]
+    d.parse_into(body, cbor.Options.deterministic())?
+    let id = d.root()
+    let .Some(field) = d.get_text(id, body, "seq") else { fail bad(83) }
+    let .Some(seq) = d.as_u64(field) else { fail bad(83) }
+    if seq == 0 || seq > 9007199254740991 { fail bad(83) }
+    let did = std.bytes.to_str(text_field(d, id, body, if sync { "did" } else { "repo" })?) ?? fail bad(50)
+    validate_did(did)?
+    let rev = text_field(d, id, body, "rev")?
+    let _ = relay_time(text_field(d, id, body, "time")?, false, true)?
+    let .Some(blocks) = d.get_text(id, body, "blocks") else { fail bad(54) }
+    let .Some(car) = d.as_bytes(blocks, body) else { fail bad(55) }
+    let at: u64 = 0
+    let cid = if sync { car_root(section(car, mut at)?)? } else { link(d, id, body, "commit")? }
+    (did, repair_target(seq, rev, cid)?)
+}
+
+fn Verifier.isolate(mut v: Verifier, frame: [u8], mut state: Converter, before: u64, mut resume: Resume, reason: u64)
+    -> bool needs { std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if !v.isolation.enabled || !resume.durable { return false }
+    let (did, target) = rejected_target(frame, mut state.doc) ?? return false
+    if !resume.expected(target.seq) || v.bootstrap.open()
+        || (v.bootstrap.start != 0 && target.seq != resume.last + 1) { return false }
+    let first = !v.isolation.targets.contains(did)
+    if first && (reason == 11 || reason == 12) {
+        // Don't immediately repeat a failed directory request on another worker.
+        target.retry_at = std.sys.Clock.now() + 5_000_000_000
+    }
+    v.isolation.record(did, target) ?? return false
+    if first {
+        if !v.cache.is_empty() { cache_forget(v.cache, did, v.port) }
+        std.sys.Stdio.eprintln("{\"event\":\"repository_quarantined\",\"did\":\"$did\",\"relay_seq\":${target.seq},\"reason\":$reason,\"pending\":${v.isolation.targets.len()}}")
+    }
+    state.seq = before
+    state.out.clear()
+    resume.prepare(target.seq, fanout.HEAD_QUARANTINE, did, Head { rev: target.rev, commit: target.commit })
+    resume.accepted(target.seq)
+    true
+}
+
+struct RepairPlan {
+    did: str
+    epoch: u64
+    seq: u64
+    cid: [u8; 36] = [0; 36]
+}
+
+fn Verifier.next_repair(mut v: Verifier) -> Option<RepairPlan> needs { std.sys.Clock } {
+    if v.isolation.order.is_empty() { return .None }
+    let now = std.sys.Clock.now()
+    if now < v.isolation.check_at { return .None }
+    for _ in 0..v.isolation.order.len() {
+        if v.isolation.next >= v.isolation.order.len() { v.isolation.next = 0 }
+        let i = v.isolation.next
+        v.isolation.next += 1
+        let did = v.isolation.order[i].clone()
+        let .Some(target) = v.isolation.targets.get_view(did) else { continue }
+        if target.conflict || target.retry_at > now || target.attempts >= 3 { continue }
+        if v.heads.get_view(did) is .Some(old) {
+            if old.inactive || old.rev >= target.rev { continue }
+        } else if v.heads.len() >= 1000000 { continue }
+        let plan = RepairPlan { did, epoch: target.epoch, seq: target.seq }
+        let _ = std.slice.copy_bytes(mut plan.cid, target.commit.view_of())
+        return .Some(plan)
+    }
+    v.isolation.check_at = now + 250_000_000
+    .None
+}
+
+struct Replacement {
+    head: Head
+    count: u64
+    rows: Vec<u8>
+    expires: u64
+}
+
+// The worker owns the network inputs, signature context and scratch tree.
+// Build a small sync CAR from the authenticated commit alone. The marker
+// names the original relay position and makes the synthesized sync explicit.
+priv fn recovery_rows(did: str, source: u64, time: RelayTime, car: [u8], snapshot: Snapshot) -> Vec<u8> fails { cbor.Error } {
+    let cid = snapshot.head.commit.view_of()
+    let at: u64 = 0
+    let _ = section(car, mut at)?
+    let marker = std.bytes.Bytes.new()
+    marker.push_bytes(b"\x3a\xa2\x65roots\x81\xd8\x2a\x58\x25\x00")
+    marker.push_bytes(cid)
+    marker.push_bytes(b"\x67version\x01")
+    loop {
+        let start = at
+        let block = section(car, mut at)?
+        if block.len() >= 36 && std.bytes.eq(block[..36], cid) {
+            marker.push_bytes(car[start..at])
+            break
+        }
+    }
+    if marker.len() > 10000 { fail bad(89) }
+    // The archive owner assigns the actual local sequence. Reserve the
+    // maximum safe decimal width here so renumbering can only shrink rows.
+    let out = std.bytes.Bytes.new()
+    envelope(mut out, false, 9007199254740991, did, time, "sync")?
+    out.push_str(",\"bloodstreamRecovery\":true,\"sync\":{\"seq\":$source,\"did\":\"$did\",\"rev\":\"${snapshot.head.rev}\",\"time\":\"")
+    out.push_bytes(time.utc)
+    out.push_str("\",\"blocks\":")
+    append_dag_bytes(mut out, marker.view_of())
+    out.push_str("}}}\n")
+    append_repair(mut out, snapshot.rows.view_of(), snapshot.count)?
+    out.into_vec()
+}
+
+priv fn download_replacement(plan: RepairPlan, port: u64, rate: std.sync.Mutex<LookupRate>) -> Replacement
+    needs { http.Client, Crypto, std.sys.Clock, secp256k1.Native } fails { cbor.Error } {
+    let did = plan.did.clone()
+    let ctx = secp256k1.Context.open() ?? fail bad(11)
+    defer ctx.close()
+    let expires = std.sys.Clock.now() + PLC_TTL_NS
+    let adaptive = rate.with { mut r => r.ceiling != 0 }
+    let doc = if adaptive { adaptive_fetch(did, port, 0, 0, rate)?.bytes } else { fetch_document(did, port)? }
+    let key = parse_document(ctx, did, doc.view_of(), port != 0)?
+    let car = fetch_repository(did, doc.view_of(), port)?
+    let at: u64 = 0
+    if !std.bytes.eq(car_root(section(car.view_of(), mut at)?)?, plan.cid) { fail bad(105) }
+    let time = relay_time(std.time.format_rfc3339(std.sys.Clock.wall()), false, true)?
+    let snap = signed_snapshot(ctx, did, car.view_of(), key, time, 9007199254740991 - fanout.MAX_REPAIR_EVENTS, fanout.MAX_FRAME_OUTPUT)?
+    let rows = recovery_rows(did, plan.seq, time, car.view_of(), snap)?
+    Replacement { head: snap.head, count: snap.count + 1, rows, expires }
+}
+
+struct RepairResult {
+    plan: RepairPlan
+    result: Option<Replacement>
+}
+
+fn repair_worker(requests: std.sync.Channel<RepairPlan>, results: std.sync.Channel<RepairResult>, port: u64,
+    rate: std.sync.Mutex<LookupRate>)
+    needs { http.Client, Crypto, std.sys.Clock, secp256k1.Native } {
+    loop {
+        let plan = requests.recv() ?? return
+        let result: Option<Replacement> = try { .Some(download_replacement(plan, port, rate)?) } catch { cbor.Error { .. } => .None }
+        let reply = RepairResult { plan, result }
+        if !(results.try_send(move reply) is .Ok) { return }
+    }
+}
+
+fn Verifier.finish_repair(mut v: Verifier, plan: RepairPlan, result: Option<Replacement>, mut state: Converter,
+    mut resume: Resume, mut child: std.sys.IoChild) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let did = plan.did.clone()
+    let .Some(target) = v.isolation.targets.lookup(did) else { return }
+    if target.epoch != plan.epoch || target.conflict { return }
+    if v.heads.get_view(did) is .Some(old) {
+        if old.inactive || old.rev >= target.rev { return }
+    } else if v.heads.len() >= 1000000 { return }
+    let now = std.sys.Clock.now()
+    if result is .Some(r) && r.expires > now && r.head.rev == target.rev && r.head.commit == target.commit
+        && r.count <= 9007199254740991 - state.seq {
+        resume.prepare_at(resume.last, fanout.HEAD_RECOVERED, did, r.head, target.seq)
+        resume.send(mut child, r.rows.view_of(), r.count, false)?
+        state.seq += r.count
+        v.heads.insert(did.clone(), r.head.clone())
+        v.isolation.complete(did)
+        std.sys.Stdio.eprintln("{\"event\":\"repository_replacement_submitted\",\"did\":\"$did\",\"relay_seq\":${target.seq},\"rows\":${r.count},\"pending\":${v.isolation.targets.len()}}")
+        return
+    }
+    target.attempts += 1
+    target.retry_at = now + if target.attempts == 1 { 5_000_000_000 } else { 30_000_000_000 }
+    std.sys.Stdio.eprintln("{\"event\":\"repository_repair_failed\",\"did\":\"$did\",\"relay_seq\":${target.seq},\"attempt\":${target.attempts}}")
+    v.isolation.targets.insert(did, target)
+}

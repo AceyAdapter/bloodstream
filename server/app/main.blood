@@ -41,7 +41,8 @@ fn cleanup(move clients: Vec<Client>) needs { std.os.Libc } {
     clients.drain_with(|move c| { c.close() })
 }
 
-priv fn Client.step(mut c: Client, flags: i16, now: u64, v2: bool, archive: Archive, codec: Codec) -> bool needs { std.os.Libc } {
+priv fn Client.step(mut c: Client, flags: i16, now: u64, v2: bool, archive: Archive, codec: Codec) -> bool
+    needs { std.os.Libc, std.sys.Clock } {
     if c.stalled || (c.deadline != 0 && now >= c.deadline) { return false }
     if (flags & (std.os.POLLHUP | std.os.POLLERR)) != 0 { return false }
     if !c.closing && (flags & std.os.POLLIN) != 0 {
@@ -75,17 +76,20 @@ priv fn accept_one(listener: std.os.Fd, mut clients: Vec<Client>, capacity: u64,
     clients.push(Client { fd, deadline: now + TIMEOUT })
 }
 
-priv fn serve(port: u16, v2: bool, wait: bool, limit: u64, path_log: str, dictionary: str)
+priv fn serve(port: u16, v2: bool, wait: bool, limit: u64, path_log: str, dictionary: str, source: str, create: bool,
+    report_sequence: bool, max_bytes: u64)
     needs { std.os.Libc, Poll, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.NotFound } {
     let codec = Codec {}
     codec.init(dictionary)?
-    let archive = Archive { enabled: !path_log.is_empty() }
+    let archive = Archive { enabled: !path_log.is_empty(), max_bytes, journal: Journal { source: source.clone(), create } }
     let fd = archive.open(path_log)?
     defer std.os.close_quiet(move fd)
     let listener = std.os.tcp_listen(0x7f000001, port, 1024)?
     defer std.os.close_quiet(move listener)
     std.os.set_nonblocking(listener)?
     let actual = std.os.port_of(listener)?
+    if !source.is_empty() { report_position(archive.journal.last)? }
+    else if report_sequence { report_position(archive.offsets.tip())? }
     let path = if v2 { XRPC } else { "/subscribe" }
     std.sys.Stdio.eprintln("ws://127.0.0.1:$actual$path")
     let clients: Vec<Client> = []
@@ -105,9 +109,13 @@ priv fn serve(port: u16, v2: bool, wait: bool, limit: u64, path_log: str, dictio
         for i in 0..clients.len() {
             if clients[i].open && clients[i].filters.next != 0 && !clients[i].closing {
                 archive.pump(fd, mut clients[i], mut codec, mut input.doc)?
-                if clients[i].filters.next != 0 && clients[i].output.len() < 524288 { pending = true }
             }
-            if eof && clients[i].filters.next == 0 && !clients[i].closing { clients[i].finish(1000) }
+            // A timestamp subscriber parked beyond the tip waits for stdin
+            // like a live reader, but stays out of the live delivery groups.
+            let next = clients[i].filters.next
+            let replay = next != 0 && next <= archive.offsets.tip()
+            if replay && !clients[i].closing && clients[i].output.len() < 524288 { pending = true }
+            if eof && !replay && !clients[i].closing { clients[i].finish(1000) }
             let events: i16 = if clients[i].closing { 0 } else { std.os.POLLIN }
             if !clients[i].output.is_empty() {
                 events |= std.os.POLLOUT
@@ -175,11 +183,27 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Poll, std.sys.Stdio, std.s
         let limit: u64 = 4096
         let archive = ""
         let dictionary = ""
+        let source = ""
+        let create = false
+        let report_sequence = false
+        let max_bytes: u64 = 0
         let i: u64 = 0
         while i < args.len() {
             if args[i] == "--v2" { v2 = true }
             else if args[i] == "--wait" { wait = true }
+            else if args[i] == "--report-sequence" && !report_sequence { report_sequence = true }
+            else if (args[i] == "--verified-source" || args[i] == "--new-verified-source")
+                && source.is_empty() && i + 1 < args.len() && !args[i + 1].is_empty() {
+                create = args[i] == "--new-verified-source"
+                i += 1
+                source = args[i]
+            }
             else if args[i] == "--archive" && i + 1 < args.len() && !args[i + 1].is_empty() { i += 1; archive = args[i] }
+            else if args[i] == "--archive-max-bytes" && max_bytes == 0 && i + 1 < args.len() {
+                i += 1
+                max_bytes = std.num.parse_u64(args[i]) ?? 0
+                if max_bytes < 8 { break }
+            }
             else if args[i] == "--dictionary" && i + 1 < args.len() && !args[i + 1].is_empty() { i += 1; dictionary = args[i] }
             else if args[i] == "--limit" && i + 1 < args.len() {
                 i += 1
@@ -196,15 +220,19 @@ pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Poll, std.sys.Stdio, std.s
             } else { break }
             i += 1
         }
-        if i != args.len() || (!v2 && (!archive.is_empty() || !dictionary.is_empty())) {
-            std.sys.Stdio.eprintln("usage: fanout [--v2 [--archive FILE] [--dictionary FILE]] [--port 0..65535] [--limit 1..4096] [--wait]")
+        if i != args.len() || (!v2 && (!archive.is_empty() || !dictionary.is_empty()))
+            || (!source.is_empty() && (archive.is_empty() || wait || report_sequence))
+            || (max_bytes != 0 && (archive.is_empty() || (!source.is_empty() && max_bytes < 40)))
+            || (report_sequence && (archive.is_empty() || wait)) {
+            std.sys.Stdio.eprintln("usage: fanout [--v2 [--archive FILE [--archive-max-bytes N]] [--dictionary FILE]] [--port 0..65535] [--limit 1..4096] [--wait]")
             return 2
         }
         try {
-            serve(port.to_u16(), v2, wait, limit, archive, dictionary)?
+            serve(port.to_u16(), v2, wait, limit, archive, dictionary, source, create, report_sequence, max_bytes)?
             0
         } catch {
             std.os.Errno { code } => {
+                if code == std.os.EFBIG && max_bytes != 0 { std.sys.Stdio.eprintln("archive: size limit of $max_bytes bytes reached") }
                 std.sys.Stdio.eprintln("fanout: errno $code")
                 1
             },

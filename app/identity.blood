@@ -11,7 +11,9 @@ enum SigningKey {
 @repr(transparent)
 struct PublicKey { priv raw: u64 }
 
-extern service Crypto {
+// OpenSSL 3 permits concurrent calls on independent keys. signed_p256
+// creates, imports, verifies and frees its own EC_KEY on the same thread.
+shareable extern service Crypto {
     fn create(nid: i32) -> Option<PublicKey> = "EC_KEY_new_by_curve_name"
     fn free(key: PublicKey) = "EC_KEY_free"
     fn import_point(key: PublicKey, point: [u8], ctx: u64) -> i32 = "EC_KEY_oct2key"
@@ -57,12 +59,6 @@ priv fn unique_fields(node: std.json.DocNode) -> bool {
     true
 }
 
-fn signing_key(ctx: secp256k1.Context, did: str, port: u64) -> SigningKey
-    needs { http.Client, secp256k1.Native } fails { cbor.Error } {
-    let bytes = fetch_document(did, port)?
-    parse_document(ctx, did, bytes.view_of())?
-}
-
 priv fn validate_did(did: str) fails { cbor.Error } {
     if did.starts_with("did:web:") {
         if did.len() > 261 || !valid_web_domain(did[8..]) { fail bad(10) }
@@ -88,13 +84,60 @@ fn fetch_document(did: str, port: u64) -> Vec<u8> needs { http.Client } fails { 
     resp.body
 }
 
-fn parse_document(ctx: secp256k1.Context, did: str, bytes: [u8]) -> SigningKey
+// Normal relay verification only checks the declaration. Explicit backfill
+// may fetch a snapshot. Local fixtures always direct requests to loopback.
+priv fn pds_origin(endpoint: str, local: bool) -> bool {
+    if local && endpoint == "http://127.0.0.1:1" { return true }
+    if !endpoint.starts_with("https://") || endpoint.len() > 268 { return false }
+    let end = endpoint.len()
+    if end > 8 && endpoint.ends_with("/") { end -= 1 }
+    let raw: [u8] = endpoint
+    let colon = std.bytes.find_byte(raw, 8, end, ':')
+    if !valid_web_domain(std.text.ascii_lower_str(endpoint[8..colon].clone())) { return false }
+    if colon == end { return true }
+    if end - colon > 6 { return false }
+    let port: u64 = 0
+    for c in raw[colon + 1..end] {
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    port > 0 && port <= 65535
+}
+
+priv fn declares_pds(root: std.json.DocNode, did: str, local: bool) -> bool {
+    let .Some(services) = root.get("service") else { return false }
+    if !services.is_array() { return false }
+    let iter = services.elems()
+    while iter.next(services) is .Some(item) {
+        if !unique_fields(item) { return false }
+        let id = value(item, "id")
+        if (id == "#atproto_pds" || id == "${did}#atproto_pds")
+            && value(item, "type") == "AtprotoPersonalDataServer" {
+            return pds_origin(value(item, "serviceEndpoint"), local)
+        }
+    }
+    false
+}
+
+test "PDS service locations are HTTPS origins, with one loopback fixture exception" {
+    assert pds_origin("https://Pds.example.org:443/", false)
+    assert pds_origin("https://example.org", false)
+    assert pds_origin("http://127.0.0.1:1", true)
+    for s in ["http://127.0.0.1:1", "https://", "https:///", "https://a.b:", "https://a.org:0",
+        "https://a.org:65536", "https://x.net/.", "https://e.net?x", "https://x.net#",
+        "https://x.net\\", "https://user@x.net", "https://x.net:\n", "https://x.net//"] {
+        assert !pds_origin(s, false)
+    }
+}
+
+fn parse_document(ctx: secp256k1.Context, did: str, bytes: [u8], local: bool) -> SigningKey
     needs { secp256k1.Native } fails { cbor.Error } {
     validate_did(did)?
     if bytes.len() > 65536 { fail bad(13) }
     let doc = std.json.Doc.new()
     doc.parse_bytes_into(bytes) ?? fail bad(13)
     if !unique_fields(doc.root()) || value(doc.root(), "id") != did { fail bad(14) }
+    if !declares_pds(doc.root(), did, local) { fail bad(90) }
     let .Some(methods) = doc.root().get("verificationMethod") else { fail bad(15) }
     if !methods.is_array() { fail bad(15) }
     let found = ""

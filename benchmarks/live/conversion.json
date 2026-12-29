@@ -1,0 +1,57 @@
+{
+  "initial": {
+    "go": "2a91976c064c84d9788bd07af0a1d3a83770c6c8b1bd5bd0cd3a412d41a08153",
+    "bloodstream": "e5378c3d6efbe581f9c773754bbcca68df46e7ea15666f268e8b6d5e5e897068",
+    "chunks": 61,
+    "bytes": 1520526497,
+    "frames": 279627,
+    "expected": 289273,
+    "bloodstreamMatches": 289273,
+    "goMatches": 289273,
+    "goDrops": 0,
+    "goInvalidFrames": 0,
+    "goInvalidRows": 0,
+    "errors": {
+      "reference": {
+        "firstChunk": 59,
+        "at": 773,
+        "count": 1
+      },
+      "bloodstream count": {
+        "firstChunk": 59,
+        "at": 4851,
+        "count": 1
+      },
+      "go count": {
+        "firstChunk": 59,
+        "at": 4851,
+        "count": 1
+      },
+      "full input accounting": {
+        "firstChunk": 61,
+        "at": 0,
+        "count": 1
+      }
+    },
+    "sha256": "7104b771b47d4d392919b7e4de3efc5b917dd94d34f2ea20b6d8754080046c80",
+    "ok": false
+  },
+  "lossless": {
+    "sha256": "7104b771b47d4d392919b7e4de3efc5b917dd94d34f2ea20b6d8754080046c80",
+    "go": "2a91976c064c84d9788bd07af0a1d3a83770c6c8b1bd5bd0cd3a412d41a08153",
+    "bloodstream": "e5378c3d6efbe581f9c773754bbcca68df46e7ea15666f268e8b6d5e5e897068",
+    "bytes": 1520526497,
+    "frames": 279627,
+    "chunks": 61,
+    "expected": 293352,
+    "goMatches": 293352,
+    "bloodstreamMatches": 293352,
+    "goDrops": 0,
+    "goInvalidRows": 0,
+    "goInvalidFrames": 0,
+    "largeIntegers": 1,
+    "nonstandardRecords": 1,
+    "errors": {},
+    "ok": true
+  }
+}

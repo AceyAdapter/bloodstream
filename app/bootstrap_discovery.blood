@@ -1,0 +1,215 @@
+namespace sieve
+
+// Inventory is untrusted. A continuation is an opaque query value, never a
+// URL. Bound response size, entries, total pages and cursor memory, including
+// a server that keeps returning a new cursor with an empty page.
+priv struct Inventory {
+    origin: str
+    method: str
+    fixture_host: str = ""
+    cursor: str = ""
+    seen: Set<str> = Set.new()
+}
+
+priv fn escape_cursor(text: str) -> str fails { cbor.Error } {
+    if text.is_empty() || text.len() > 1024 { fail bad(110) }
+    let hex = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str(text).view_of() {
+        if letter(byte) || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.' || byte == '_' || byte == '~' {
+            out.push_byte(byte)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(byte >> 4).to_u64()])
+            out.push_byte(hex[(byte & 15).to_u64()])
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? fail bad(110)
+}
+
+priv fn Inventory.page(mut inv: Inventory, mut pages: u64) -> std.json.Doc
+    needs { http.Client } fails { cbor.Error } {
+    if pages >= 100000 || inv.seen.len() >= 4096 { fail bad(110) }
+    pages += 1
+    let url = "${inv.origin}/xrpc/com.atproto.sync.${inv.method}?limit=1000"
+    if !inv.cursor.is_empty() { url.push("&cursor=${inv.cursor}") }
+    let req = http.ClientRequest.get(url).with_max_response_bytes(1048576)
+        .with_timeout(http.ClientTimeout { total_ms: 15000 })
+    if !inv.fixture_host.is_empty() { req.headers.set("X-Bloodstream-Host", inv.fixture_host) ?? fail bad(110) }
+    let resp = http.Client.execute(req) ?? fail bad(111)
+    if resp.status != 200 { fail bad(111) }
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(resp.body.view_of()) ?? fail bad(110)
+    if !unique_fields(doc.root()) { fail bad(110) }
+    inv.cursor = ""
+    if doc.root().get("cursor") is .Some(field) {
+        let next = field.as_str() ?? fail bad(110)
+        if !inv.seen.insert(next.clone()) { fail bad(110) }
+        inv.cursor = escape_cursor(next)?
+    }
+    doc
+}
+
+priv fn inventory_origin(host: str, port: u64) -> str {
+    if port == 0 { "https://$host" } else { "http://127.0.0.1:$port" }
+}
+
+priv fn roster(port: u64, mut pages: u64) -> Vec<str> needs { http.Client, std.sys.Stdio } fails { cbor.Error } {
+    let inv = Inventory { origin: inventory_origin("bsky.network", port), method: "listHosts" }
+    let hosts: Vec<str> = []
+    let seen = Set.new<str>()
+    loop {
+        let doc = inv.page(mut pages)?
+        let .Some(items) = doc.root().get("hosts") else { fail bad(110) }
+        if !items.is_array() { fail bad(110) }
+        let iter = items.elems()
+        let count: u64 = 0
+        while iter.next(items) is .Some(item) {
+            count += 1
+            if count > 1000 || seen.len() >= 10000 || !unique_fields(item) { fail bad(110) }
+            let host = std.text.ascii_lower_str(value(item, "hostname"))
+            if !valid_web_domain(host) || !seen.insert(host.clone()) { fail bad(110) }
+            let status = value(item, "status")
+            if status == "banned" {
+                std.sys.Stdio.eprintln("bloodstream: bootstrap excludes banned host $host")
+                continue
+            }
+            if status != "active" && status != "idle" && status != "offline" { fail bad(110) }
+            hosts.push(host)
+        }
+        if inv.cursor.is_empty() { break }
+    }
+    if hosts.is_empty() { fail bad(110) }
+    hosts
+}
+
+priv struct ListedRepo {
+    did: str
+    head: str
+    rev: str
+}
+
+// Snapshot creates are observations of current state. Do not manufacture a
+// relay #sync or use a list cursor or local event number as its sequence.
+priv fn bootstrap_rows(snapshot: Snapshot, b: BootstrapState) -> std.bytes.Bytes fails { cbor.Error } {
+    if snapshot.count > fanout.MAX_REPAIR_EVENTS { fail bad(106) }
+    let rows = snapshot.rows.view_of()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for i in 0..snapshot.count {
+        let end = std.bytes.find_byte(rows, at, rows.len(), 10)
+        if end == rows.len() || end < at + 2 || !std.bytes.eq(rows[end - 2..end], b"}}") { fail bad(106) }
+        let start = out.len()
+        out.push_bytes(rows[at..end - 2])
+        out.push_str(",\"bloodstreamBootstrap\":{\"index\":${i + 1},\"records\":${snapshot.count},\"watermark\":${b.start},\"gapAfter\":${b.gap_after}}}}\n")
+        if out.len() - start > fanout.LINE_LIMIT + 1 || out.len() + snapshot.count * 48 > fanout.MAX_FRAME_OUTPUT { fail bad(106) }
+        at = end + 1
+    }
+    if at != rows.len() { fail bad(106) }
+    out
+}
+
+// One batch at a time. Even when all responses arrive simultaneously at
+// most four 64 MiB exports are retained. Verify and append in roster order.
+priv fn bootstrap_batch(batch: [ListedRepo], host: str, ctx: secp256k1.Context, mut gate: Verifier,
+    mut r: Resume, mut writer: fanout.BootstrapWriter, fd: std.os.Fd)
+    needs { http.Client, std.os.Libc, std.sys.Clock, Crypto, secp256k1.Native } fails { cbor.Error, std.os.Errno } {
+    if batch.is_empty() { return }
+    let requests: Vec<http.ClientRequest> = []
+    let keys: Vec<SigningKey> = []
+    for item in batch { requests.push(document_request(item.did, gate.port)?) }
+    let docs = http.Client.execute_all(requests.view_of(), batch.len())
+    if docs.len() != batch.len() { fail bad(111) }
+    requests.clear()
+    for i in 0..batch.len() {
+        let .Ok(doc) = docs[i] else { fail bad(111) }
+        if doc.status != 200 { fail bad(111) }
+        let did = batch[i].did
+        keys.push(parse_document(ctx, did, doc.body.view_of(), gate.port != 0)?)
+        // Cross-check attribution even on loopback; only the transport is
+        // substituted. Never follow a redirect or an arbitrary listed URL.
+        let path = "/xrpc/com.atproto.sync.getRepo?did=$did"
+        if repository_url(did, doc.body.view_of(), 0)? != "https://$host$path" { fail bad(112) }
+        let url = inventory_origin(host, gate.port)
+        url.push(path)
+        requests.push(http.ClientRequest.get(url).with_max_response_bytes(MAX_SNAPSHOT_BYTES)
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, idle_ms: 10000, total_ms: 30000 }))
+    }
+    let cars = http.Client.execute_all(requests.view_of(), batch.len())
+    if cars.len() != batch.len() { fail bad(111) }
+    for i in 0..batch.len() {
+        let .Ok(response) = cars[i] else { fail bad(111) }
+        if response.status != 200 { fail bad(111) }
+        let item = batch[i]
+        let car = response.body.view_of()
+        let at: u64 = 0
+        let root = car_root(section(car, mut at)?)?
+        let cid = std.bytes.Bytes.new()
+        append_cid(mut cid, root)
+        if !std.bytes.eq(cid.view_of(), item.head) { fail bad(105) }
+        let now = relay_time(std.time.format_rfc3339(std.sys.Clock.wall()), false, true)?
+        let snapshot = signed_snapshot(ctx, item.did, car, keys[i], now, r.restored, fanout.MAX_FRAME_OUTPUT)?
+        if snapshot.head.rev != item.rev || !std.bytes.eq(snapshot.head.commit.view_of(), root) { fail bad(105) }
+        let rows = bootstrap_rows(snapshot, gate.bootstrap)?
+        r.prepare(r.last, fanout.BOOT_SNAPSHOT, item.did, snapshot.head)
+        r.stage(mut writer, fd, rows.view_of(), snapshot.count)?
+        gate.heads.insert(item.did.clone(), snapshot.head)
+    }
+}
+
+priv fn discover(ctx: secp256k1.Context, workers: u64, mut gate: Verifier, mut r: Resume,
+    mut writer: fanout.BootstrapWriter, fd: std.os.Fd)
+    needs { http.Client, std.sys.Stdio, std.os.Libc, std.sys.Clock, Crypto, secp256k1.Native } fails { cbor.Error, std.os.Errno } {
+    let pages: u64 = 0
+    let hosts = roster(gate.port, mut pages)?
+    let batch: Vec<ListedRepo> = []
+    for h in 0..hosts.len() {
+        let host = hosts[h].clone()
+        let inv = Inventory { origin: inventory_origin(host, gate.port), method: "listRepos",
+            fixture_host: if gate.port != 0 { host.clone() } else { "" } }
+        loop {
+            let doc = inv.page(mut pages)?
+            let .Some(repos) = doc.root().get("repos") else { fail bad(110) }
+            if !repos.is_array() { fail bad(110) }
+            let iter = repos.elems()
+            let count: u64 = 0
+            while iter.next(repos) is .Some(item) {
+                count += 1
+                if count > 1000 || gate.bootstrap.listed >= 1000000 || !unique_fields(item) { fail bad(110) }
+                let did = value(item, "did")
+                validate_did(did)?
+                if gate.heads.contains(did) || gate.bootstrap.eligible.contains(did) { fail bad(112) }
+                let .Some(flag) = item.get("active") else { fail bad(110) }
+                let active = flag.as_bool() ?? fail bad(110)
+                gate.bootstrap.listed += 1
+                if !active {
+                    r.prepare(r.last, fanout.BOOT_INACTIVE, did, Head {})
+                    r.stage(mut writer, fd, b"", 0)?
+                    gate.heads.insert(did, Head { inactive: true })
+                    continue
+                }
+                let head = value(item, "head")
+                let rev = value(item, "rev")
+                if !valid_rev(rev) || !head.starts_with("bafyrei") || head.len() != 59 { fail bad(110) }
+                let _ = gate.bootstrap.eligible.insert(did.clone())
+                batch.push(ListedRepo { did, head, rev })
+                if batch.len() == workers {
+                    bootstrap_batch(batch.view_of(), host, ctx, mut gate, mut r, mut writer, fd)?
+                    batch.clear()
+                }
+            }
+            bootstrap_batch(batch.view_of(), host, ctx, mut gate, mut r, mut writer, fd)?
+            batch.clear()
+            if inv.cursor.is_empty() { break }
+        }
+    }
+    if gate.bootstrap.listed == 0 { fail bad(110) }
+    // Fail closed on topology changes instead of declaring a partial crawl
+    // complete. Ordering may change between listings.
+    let proof = roster(gate.port, mut pages)?
+    let original = Set.new<str>()
+    for host in hosts { let _ = original.insert(host.clone()) }
+    if proof.len() != hosts.len() { fail bad(112) }
+    for host in proof { if !original.contains(host) { fail bad(112) } }
+    std.sys.Stdio.eprintln("bloodstream: bootstrap hosts=${hosts.len()} pages=$pages repositories=${gate.bootstrap.listed} active=${gate.bootstrap.eligible.len()} records=${r.restored}")
+}

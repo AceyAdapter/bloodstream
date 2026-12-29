@@ -1,0 +1,222 @@
+namespace sieve
+
+fn bootstrap_failure(at: u64) -> str {
+    match at {
+        105 => "export does not match the listed commit and revision",
+        106 => "snapshot exceeds the journal budget",
+        110 => "malformed or oversized inventory, unsafe host, or cursor cycle",
+        111 => "inventory, identity, or repository request failed",
+        112 => "duplicate DID, mismatched PDS, or changed host roster",
+        113 => "missing or inconsistent relay watermark",
+        114 => "snapshot and replay could not be joined safely",
+        115 => "the old cursor was not confirmed expired",
+        _ => "invalid inventory, signed repository, relay frame, or prior archive"
+    }
+}
+
+// An operator can only abandon an expired position in a *different* file.
+// Check the exact advisory; a transport failure, arbitrary error, jump,
+// FutureCursor or malformed body never grants permission to skip history.
+fn expired_cursor(data: [u8]) -> bool fails { cbor.Error } {
+    let d = cbor.Doc.new()
+    d.parse_into(data, cbor.Options { allow_trailing: true, allow_indefinite: false,
+        reject_duplicate_keys: true, require_canonical: true })?
+    let .Some(op) = d.get_text(d.root(), data, "op") else { return false }
+    let field = if d.as_i64(op) == .Some(1) && d.len(d.root()) == 2
+        && std.bytes.eq(text_field(d, d.root(), data, "t")?, b"#info") { "name" }
+        else if d.as_i64(op) == .Some(-1) && d.len(d.root()) == 1 { "error" }
+        else { return false }
+    let body = data[d.consumed_bytes()..]
+    d.parse_into(body, cbor.Options.deterministic())?
+    let id = d.root()
+    if d.get_text(id, body, "message").is_some() {
+        if d.len(id) != 2 { return false }
+        let _ = text_field(d, id, body, "message")?
+    } else if d.len(id) != 1 { return false }
+    std.bytes.eq(text_field(d, id, body, field)?, b"OutdatedCursor")
+}
+
+priv fn next_binary(mut socket: http.WsConn) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { http.WsConnError, cbor.Error } {
+    let deadline = std.sys.Clock.now() + 30000000000
+    loop {
+        let event = socket.next_event(deadline)?
+        match move event {
+            .Some(.Message(.Binary(bytes))) => return bytes,
+            .Some(.Message(.Text(_))) | .Some(.Closed(_)) | .None => fail bad(113),
+            _ => continue
+        }
+    }
+}
+
+// Parse routing information for a possible overlap. All fields, CARs,
+// signatures and operations still pass through the full verifier below.
+priv fn bootstrap_hint(frame: [u8]) -> (str, str, str) fails { cbor.Error } {
+    let d = cbor.Doc.new()
+    d.parse_into(frame, cbor.Options { allow_trailing: true, allow_indefinite: false,
+        reject_duplicate_keys: true, require_canonical: true })?
+    let tag = std.bytes.to_str(text_field(d, d.root(), frame, "t")?) ?? fail bad(113)
+    let body = frame[d.consumed_bytes()..]
+    d.parse_into(body, cbor.Options.deterministic())?
+    let did = std.bytes.to_str(text_field(d, d.root(), body, if tag == "#commit" { "repo" } else { "did" })?) ?? fail bad(113)
+    let rev = if tag == "#commit" { std.bytes.to_str(text_field(d, d.root(), body, "rev")?) ?? fail bad(113) } else { "" }
+    (tag, did, rev)
+}
+
+priv struct Watermark {
+    seq: u64
+    digest: [u8; 32]
+    did: str
+    head: Head
+}
+
+// Sample an actual subscribeRepos event. Neither listHosts.seq, listRepos
+// pagination, the local clock nor an HTTP status constitutes a relay cursor.
+priv fn observe_tip(ctx: secp256k1.Context, port: u64) -> Watermark
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup,
+        http.Client, Crypto, secp256k1.Native } fails { http.WsConnError, cbor.Error } {
+    let socket = http.WsConn.connect(relay_url(port), [], .None, relay_config(port))?
+    defer socket.abort()
+    let bytes = next_binary(mut socket)?
+    let frame = bytes.view_of()
+    let (_, did, _) = bootstrap_hint(frame)?
+    let heads = Map.new<str, Head>()
+    let diff = Diff {}
+    let state = Converter.new("", false)
+    // Allow inspect_frame to decode a signed sync without a prior head.
+    let item = inspect_frame(heads, mut diff, frame, mut state.doc, false, mut state.seq, mut state.out, did)?
+    if !item.control {
+        validate_did(item.did)?
+        if !timely_revision(item.head.rev, std.sys.Clock.wall().ns) { fail bad(87) }
+        let doc = fetch_document(item.did, port)?
+        let key = parse_document(ctx, item.did, doc.view_of(), port != 0)?
+        if !signed(ctx, key, item.unsigned.view_of(), item.sig) { fail bad(47) }
+    }
+    Watermark { seq: item.seq, digest: std.crypto.sha256(frame), did: item.did, head: item.head }
+}
+
+// A signed first probe is also a known predecessor. If discovery has
+// moved ahead for this DID, require a complete chain from the probe to its
+// snapshot even when no other frame for it arrives before the second tip.
+priv fn anchor_probe(first: Watermark, mut gate: Verifier) fails { cbor.Error } {
+    if first.head.rev.is_empty() { return }
+    let .Some(listed) = gate.heads.get_view(first.did) else { fail bad(114) }
+    if listed.inactive || listed.rev < first.head.rev { fail bad(114) }
+    if listed.rev == first.head.rev {
+        if listed.commit != first.head.commit || listed.root != first.head.root { fail bad(114) }
+        let _ = gate.bootstrap.eligible.remove(first.did)
+        return
+    }
+    gate.bootstrap.begin_overlap(mut gate.heads, first.did, first.head.rev)?
+    gate.heads.insert(first.did.clone(), first.head.clone())
+}
+
+priv fn merge_interval(ctx: secp256k1.Context, tip: Watermark, mut gate: Verifier, mut r: Resume,
+    mut writer: fanout.BootstrapWriter, fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
+        http.Client, Crypto, secp256k1.Native, std.os.Libc } fails { http.WsConnError, cbor.Error, std.os.Errno } {
+    if tip.seq <= r.last { fail bad(113) }
+    let socket = http.WsConn.connect(r.url(), [], .None, relay_config(gate.port))?
+    defer socket.abort()
+    let state = Converter.new("", false)
+    state.seq = r.restored
+    let rate = std.sync.Mutex.new(LookupRate.new(0))
+    defer { let _ = std.sync.Mutex.into_inner(move rate) }
+    while r.last < tip.seq {
+        let bytes = next_binary(mut socket)?
+        let frame = bytes.view_of()
+        if (expired_cursor(frame) ?? false) {
+            std.sys.Stdio.eprintln("bloodstream: bootstrap watermark expired; no cutover, restart in a fresh archive")
+            fail bad(113)
+        }
+        let (tag, did, rev) = bootstrap_hint(frame)?
+        if (tag == "#sync" || tag == "#account") && gate.bootstrap.targets.contains(did) { fail bad(114) }
+        if tag == "#commit" && gate.bootstrap.eligible.contains(did) {
+            let .Some(base) = gate.heads.get_view(did) else { fail bad(114) }
+            if rev <= base.rev { gate.bootstrap.begin_overlap(mut gate.heads, did, rev)? }
+            else { let _ = gate.bootstrap.eligible.remove(did) }
+        } else if tag == "#sync" { let _ = gate.bootstrap.eligible.remove(did) }
+        state.out.clear()
+        gate.verify(ctx, frame, .None, mut state, mut r, rate)?
+        if r.last == tip.seq && std.crypto.sha256(frame) != tip.digest { fail bad(113) }
+        if tag == "#commit" && gate.bootstrap.targets.contains(did) {
+            let .Some(head) = gate.heads.get_view(did) else { fail bad(114) }
+            gate.bootstrap.overlap(did, head)?
+            // Keep the actual signed identifiers and upstream position.
+            // No second create, stale update or deletion hits subscribers.
+            r.prepare(r.last, fanout.BOOT_OVERLAP, did, head)
+            r.stage(mut writer, fd, b"", 0)?
+            state.seq = r.restored
+        } else {
+            r.stage(mut writer, fd, state.out.view_of(), state.seq - r.restored)?
+        }
+    }
+    if !gate.bootstrap.targets.is_empty() {
+        std.sys.Stdio.eprintln("bloodstream: bootstrap overlap did not reach every signed snapshot")
+        fail bad(114)
+    }
+}
+
+priv fn build_bootstrap(path: str, port: u64, workers: u64, previous: u64, max_bytes: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
+        http.Client, Crypto, secp256k1.Native, std.os.Libc, fanout.Poll } fails { http.WsConnError, cbor.Error, std.os.Errno } {
+    let ctx = secp256k1.Context.open() ?? fail bad(47)
+    defer ctx.close()
+    let writer = fanout.BootstrapWriter.new()
+    let fd = writer.open(path, relay_url(port), max_bytes)?
+    defer std.os.close_quiet(move fd)
+    let first = observe_tip(ctx, port)?
+    if first.seq <= previous { fail bad(113) }
+    let gate = Verifier { port, bootstrap: BootstrapState { start: first.seq, gap_after: previous } }
+    let r = Resume { durable: true, port, last: first.seq }
+    std.sys.Stdio.eprintln("bloodstream: bootstrap relay watermark=${first.seq}")
+    if previous != 0 { report_gap(previous, first.seq) }
+    r.boundary(fanout.BOOT_BEGIN, previous)
+    r.stage(mut writer, fd, b"", 0)?
+    discover(ctx, workers, mut gate, mut r, mut writer, fd)?
+    anchor_probe(first, mut gate)?
+    let tip = observe_tip(ctx, port)?
+    merge_interval(ctx, tip, mut gate, mut r, mut writer, fd)?
+    r.boundary(fanout.BOOT_SEAL, gate.bootstrap.listed)
+    r.stage(mut writer, fd, b"", 0)?
+    std.sys.Stdio.eprintln("bloodstream: bootstrap sealed cutover=${r.last} verified_overlap_commits=${gate.bootstrap.overlaps} events=${r.restored}")
+    r.last
+}
+
+fn report_gap(old: u64, start: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodstream: HISTORY GAP relay sequences ${old + 1}..$start inclusive; new archive starts from current snapshots, local cursors restart at 1")
+}
+
+priv fn old_cursor(mut reader: fanout.JournalReader, fd: std.os.Fd) -> u64
+    needs { std.os.Libc } fails { cbor.Error, std.os.Errno } {
+    let gate = Verifier {}
+    let resume = Resume {}
+    let update = std.bytes.Bytes.with_capacity(fanout.MAX_UPDATE)
+    while reader.next(fd, resume.restored + 1, mut update)? {
+        restore_update(update.view_of(), mut gate, mut resume)?
+    }
+    if gate.bootstrap.open() || resume.last == 0 { fail bad(91) }
+    resume.last
+}
+
+fn run_bootstrap(path: str, old: str, port: u64, workers: u64, max_bytes: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup,
+        http.Client, Crypto, secp256k1.Native, std.os.Libc, fanout.Poll } fails { http.WsConnError, cbor.Error, std.os.Errno } {
+    if old.is_empty() { return build_bootstrap(path, port, workers, 0, max_bytes)? }
+    let reader = fanout.JournalReader.new()
+    let fd = reader.open(old, relay_url(port))?
+    defer std.os.close_quiet(move fd)
+    let last = old_cursor(mut reader, fd)?
+    let resume = Resume { port, last }
+    let socket = http.WsConn.connect(resume.url(), [], .None, relay_config(port))?
+    let response = try { next_binary(mut socket)? } catch {
+        reason => { socket.abort(); fail reason }
+    }
+    socket.abort()
+    if !(expired_cursor(response.view_of()) ?? false) {
+        std.sys.Stdio.eprintln("bloodstream: recovery refused; relay did not confirm OutdatedCursor at $last")
+        fail bad(115)
+    }
+    build_bootstrap(path, port, workers, last, max_bytes)?
+}

@@ -1,28 +1,77 @@
 namespace sieve
 
 // An independent signature and signed-tree proof gate. It deliberately stops
-// on incomplete proofs, sync requests and discontinuities instead of guessing.
+// on incomplete proofs, unconfirmed syncs and discontinuities.
 struct Head {
     rev: str = ""
     root: Vec<u8> = []
     commit: Vec<u8> = []
     key: Option<SigningKey> = .None
     expires: u64 = 0
+    inactive: bool = false
 }
 
 struct Verifier {
     heads: Map<str, Head> = Map.new()
+    bootstrap: BootstrapState = BootstrapState {}
+    diff: Diff = Diff {}
     port: u64 = 0
     cache: str = ""
+    repair_did: str = ""
+    repair_car: str = ""
+    lookup_retries: u64 = 0
+    isolation: Isolation = Isolation {}
+}
+
+priv fn data_link(d: cbor.Doc, tag: cbor.NodeId, body: [u8]) -> [u8] from { d, body } fails { cbor.Error } {
+    if d.tag_number(tag) != .Some(42) { fail bad(21) }
+    let .Some(child) = d.tag_child(tag) else { fail bad(22) }
+    let .Some(bytes) = d.as_bytes(child, body) else { fail bad(23) }
+    if bytes.len() != 37 || bytes[0] != 0 || !repo_block(bytes[1..]) { fail bad(24) }
+    bytes[1..]
 }
 
 priv fn link(d: cbor.Doc, id: cbor.NodeId, body: [u8], name: str) -> [u8] from { d, body } fails { cbor.Error } {
     let .Some(tag) = d.get_text(id, body, name) else { fail bad(20) }
-    if d.tag_number(tag) != .Some(42) { fail bad(21) }
-    let .Some(child) = d.tag_child(tag) else { fail bad(22) }
-    let .Some(bytes) = d.as_bytes(child, body) else { fail bad(23) }
-    if bytes.len() != 37 || bytes[0] != 0 { fail bad(24) }
-    bytes[1..]
+    let cid = data_link(d, tag, body)?
+    if cid[1] != 0x71 { fail bad(24) }
+    cid
+}
+
+// Lexicon objects are open. If a message extends the known schema, check
+// its data model on the already parsed, depth-limited CBOR tape. An opaque
+// byte string (including the CAR) costs one node regardless of its length.
+priv fn check_value(d: cbor.Doc, id: cbor.NodeId, body: [u8]) fails { cbor.Error } {
+    match d.kind(id) {
+        .Map => {
+            let iter = d.map_iter(id)
+            while iter.next(d) is .Some((k, v)) {
+                let .Some(key) = d.as_str_bytes(k, body) else { fail bad(95) }
+                if std.bytes.eq(key, b"$link") || std.bytes.eq(key, b"$bytes") { fail bad(93) }
+                if std.bytes.eq(key, b"$type") {
+                    let .Some(name) = d.as_str_bytes(v, body) else { fail bad(92) }
+                    if name.is_empty() { fail bad(92) }
+                    // The type marker gives a blob its meaning even in an
+                    // unknown field. Check it as we do when rendering records.
+                    if std.bytes.eq(name, b"blob") {
+                        let .Some(ref) = d.get_text(id, body, "ref") else { fail bad(94) }
+                        let .Some(size) = d.get_text(id, body, "size") else { fail bad(94) }
+                        if data_link(d, ref, body)?[1] != 0x55 || d.as_u64(size).is_none()
+                            || text_field(d, id, body, "mimeType")?.is_empty() { fail bad(94) }
+                    }
+                }
+                check_value(d, v, body)?
+            }
+        },
+        .Array => {
+            let iter = d.array_iter(id)
+            while iter.next(d) is .Some(item) { check_value(d, item, body)? }
+        },
+        .Tag => { let _ = data_link(d, id, body)? },
+        .Unsigned | .Negative => { if d.as_i64(id).is_none() { fail bad(95) } },
+        .Text | .Bytes | .Null | .Bool => {},
+        _ => fail bad(95),
+    }
 }
 
 priv fn cid_link(mut d: cbor.Decoder, bytes: [u8]) -> [u8] from { bytes } fails { cbor.Error } {
@@ -37,67 +86,29 @@ priv fn child_link(mut d: cbor.Decoder, bytes: [u8]) -> [u8] from { bytes } fail
     cid_link(mut d, bytes)?
 }
 
-// Follow the search path in the signed MST, expanding byte-prefix-compressed
-// keys. An omitted subtree is not evidence of absence: its block must resolve.
-priv fn prove(car: [u8], root: [u8], path: [u8], expected: [u8]) fails { cbor.Error } {
-    let branch = root
-    let prev = std.bytes.Bytes.new()
-    let key = std.bytes.Bytes.new()
-    for _ in 0..64 {
-        let node = record(car, branch)?
-        let d = cbor.Decoder.new(node, cbor.Options.deterministic())?
-        if d.map(node)? != .Some(2) || !std.bytes.eq(d.str_slice(node)?, b"e") { fail bad(30) }
-        let .Some(n) = d.array(node)? else { fail bad(31) }
-        prev.clear()
-        let right: [u8] = []
-        let found = false
-        let use_left = true
-        for i in 0..n {
-            if d.map(node)? != .Some(4) || !std.bytes.eq(d.str_slice(node)?, b"k") { fail bad(32) }
-            let suffix = d.bytes_slice(node)?
-            if !std.bytes.eq(d.str_slice(node)?, b"p") { fail bad(33) }
-            let prefix = d.u64(node)?
-            if prefix > prev.len() || suffix.len() + prefix > 1024 { fail bad(34) }
-            key.clear()
-            key.push_bytes(prev.view_of()[..prefix])
-            key.push_bytes(suffix)
-            if i > 0 && !(std.bytes.cmp(prev.view_of(), key.view_of()) is .Less) { fail bad(35) }
-            if !std.bytes.eq(d.str_slice(node)?, b"t") { fail bad(36) }
-            let next = child_link(mut d, node)?
-            if !std.bytes.eq(d.str_slice(node)?, b"v") { fail bad(37) }
-            let cid = cid_link(mut d, node)?
-            match std.bytes.cmp(key.view_of(), path) {
-                .Equal => {
-                    if !std.bytes.eq(cid, expected) { fail bad(38) }
-                    found = true
-                },
-                .Less => { right = next; use_left = false },
-                .Greater => {}
-            }
-            std.mem.swap(mut prev, mut key)
-        }
-        if !std.bytes.eq(d.str_slice(node)?, b"l") { fail bad(39) }
-        let left = child_link(mut d, node)?
-        d.expect_end()?
-        if found { return }
-        let next = if use_left { left } else { right }
-        if next.is_empty() {
-            if expected.is_empty() { return }
-            fail bad(40)
-        }
-        branch = next
-    }
-    fail bad(41)
+// A structural check alone cannot authenticate a commit. The live verifier
+// must check the signature before installing this proposed head or publishing.
+priv struct Proposal {
+    did: str
+    seq: u64
+    control: bool = false
+    confirmation: bool = false
+    unanchored: bool = false
+    repair_time: Option<RelayTime> = .None
+    active: Option<bool> = .None
+    head: Head = Head {}
+    unsigned: std.bytes.Bytes = std.bytes.Bytes.new()
+    sig: [u8; 64] = [0; 64]
 }
 
-priv fn check_commit(ctx: secp256k1.Context, commit: [u8], did: [u8], rev: [u8], key: SigningKey, previous: [u8]) -> Vec<u8>
-    needs { Crypto, secp256k1.Native } fails { cbor.Error } {
+priv fn read_commit(mut next: Proposal, commit: [u8], did: [u8], rev: [u8]) fails { cbor.Error } {
     let d = cbor.Decoder.new(commit, cbor.Options.deterministic())?
     if d.map(commit)? != .Some(6) || !std.bytes.eq(d.str_slice(commit)?, b"did") || !std.bytes.eq(d.str_slice(commit)?, did)
         || !std.bytes.eq(d.str_slice(commit)?, b"rev") || !std.bytes.eq(d.str_slice(commit)?, rev) { fail bad(42) }
     let end = d.at()
     if !std.bytes.eq(d.str_slice(commit)?, b"sig") { fail bad(43) }
     let sig = d.bytes_slice(commit)?
+    if sig.len() != 64 { fail bad(47) }
     let start = d.at()
     if !std.bytes.eq(d.str_slice(commit)?, b"data") { fail bad(44) }
     let data = cid_link(mut d, commit)?
@@ -105,94 +116,254 @@ priv fn check_commit(ctx: secp256k1.Context, commit: [u8], did: [u8], rev: [u8],
     // Some v3 writers still populate the signed, nullable previous commit
     // link. It refers to the prior commit CID, not its MST data root.
     let prev = child_link(mut d, commit)?
-    if !prev.is_empty() && !previous.is_empty() && !std.bytes.eq(prev, previous) { fail bad(45) }
+    if !next.confirmation && !prev.is_empty() && !next.head.commit.is_empty()
+        && !std.bytes.eq(prev, next.head.commit.view_of()) { fail bad(45) }
     if !std.bytes.eq(d.str_slice(commit)?, b"version") || d.u64(commit)? != 3 { fail bad(46) }
     d.expect_end()?
-    let unsigned = std.bytes.Bytes.new()
-    unsigned.push_byte(0xa5)
-    unsigned.push_bytes(commit[1..end])
-    unsigned.push_bytes(commit[start..])
-    if !signed(ctx, key, unsigned.view_of(), sig) { fail bad(47) }
-    let result: Vec<u8> = []
-    result.push_bytes(data)
-    result
+    next.unsigned.reserve(commit.len())
+    next.unsigned.push_byte(0xa5)
+    next.unsigned.push_bytes(commit[1..end])
+    next.unsigned.push_bytes(commit[start..])
+    let _ = std.slice.copy_bytes(mut next.sig, sig)
+    next.head.root = data.to_vec()
 }
 
-fn Verifier.verify(mut v: Verifier, ctx: secp256k1.Context, frame: [u8], document: Option<KeyDocument>, mut d: cbor.Doc)
-    needs { http.Client, Crypto, std.sys.Clock, std.os.Libc, secp256k1.Native } fails { cbor.Error } {
-    // Reuse the converter's storage, parsing the frame again under the
-    // verifier's strict CBOR policy independently of any speculative hint.
-    d.parse_into(frame, cbor.Options { allow_trailing: true, allow_indefinite: false })?
+// Common checks for a commit in either wire layout, or a sync confirmation.
+// Never use the asserted previous root to override an already observed head.
+priv fn inspect_commit(heads: Map<str, Head>, mut diff: Diff, seq: u64, repo: [u8], rev: [u8], car: [u8],
+    commit: [u8], since: Option<[u8]>, prev_data: [u8], confirmation: bool)
+    -> (Proposal, MstHash) fails { cbor.Error } {
+    if seq == 0 || seq > 9007199254740991 { fail bad(83) }
+    let did = std.bytes.to_str(repo) ?? fail bad(50)
+    validate_did(did)?
+    if !valid_rev(rev) { fail bad(51) }
+    let revision = std.bytes.to_str(rev) ?? fail bad(51)
+    let head = heads.lookup(did) ?? Head {}
+    if head.inactive { fail bad(85) }
+    let prior = MstHash { raw: [0; 32] }
+    if confirmation {
+        if head.rev.is_empty() || revision != head.rev || car.len() > 10000 { fail bad(89) }
+    } else {
+        if head.rev.is_empty() && heads.len() >= 1000000 && !heads.contains(did) { fail bad(53) }
+        if since is .Some(prev) {
+            if !valid_rev(prev) || !(std.bytes.cmp(prev, rev) is .Less) { fail bad(81) }
+            if !head.rev.is_empty() && (!std.bytes.eq(prev, head.rev) || !std.bytes.eq(prev_data, head.root.view_of())) {
+                fail bad(52)
+            }
+            prior = mst_hash(prev_data)?
+        } else {
+            prior = MstHash { raw: std.crypto.sha256(b"\xa2\x61e\x80\x61l\xf6") }
+            if !head.rev.is_empty() || (!prev_data.is_empty() && mst_hash(prev_data)? != prior) { fail bad(80) }
+        }
+    }
+    let root = diff.index_car(car)?
+    if !std.bytes.eq(root, if confirmation { head.commit.view_of() } else { commit }) { fail bad(57) }
+    let unanchored = since.is_some() && head.rev.is_empty()
+    let next = Proposal { did, head, seq, confirmation, unanchored }
+    read_commit(mut next, diff.block(car, root)?, repo, rev)?
+    next.head.commit = root.to_vec()
+    next.head.rev = revision
+    (next, prior)
+}
+
+// Verification and offline audit share both decoders. The common create
+// layout has no optional fields or extensions. All other layouts, including
+// alternate header order, go through the generic CBOR document.
+priv fn inspect_frame(heads: Map<str, Head>, mut diff: Diff, frame: [u8], mut d: cbor.Doc,
+    legacy: bool, mut local: u64, mut out: std.bytes.Bytes, repair_did: str)
+    -> Proposal fails { cbor.Error } {
+    if read_create(frame) is .Some(item) {
+        let repo = item.did.bytes(frame)
+        let rev = item.rev.bytes(frame)
+        let car = item.blocks.bytes(frame)
+        let (next, prior) = inspect_commit(heads, mut diff, item.seq, repo, rev, car, item.commit.bytes(frame),
+            .Some(item.since.bytes(frame)), item.prev_data.bytes(frame), false)?
+        let time = relay_time(item.time.bytes(frame), legacy, true)?
+        diff.change(car, repo, rev, time, item.path.bytes(frame), b"create", .None, item.cid.bytes(frame),
+            legacy, mut local, mut out)?
+        diff.prove(car, next.head.root.view_of(), prior)?
+        return next
+    }
+    d.parse_into(frame, cbor.Options { allow_trailing: true, allow_indefinite: false, reject_duplicate_keys: true, require_canonical: true })?
+    let .Some(op) = d.get_text(d.root(), frame, "op") else { fail bad(49) }
+    if d.as_i64(op) != .Some(1) { fail bad(49) }
     let kind = text_field(d, d.root(), frame, "t")?
-    let control = std.bytes.eq(kind, b"#account") || std.bytes.eq(kind, b"#identity")
-    if !control && !std.bytes.eq(kind, b"#commit") { fail bad(49) }
+    if d.len(d.root()) > 2 { check_value(d, d.root(), frame)? }
+    let account = std.bytes.eq(kind, b"#account")
+    let control = account || std.bytes.eq(kind, b"#identity")
+    let confirmation = std.bytes.eq(kind, b"#sync")
+    if !control && !confirmation && !std.bytes.eq(kind, b"#commit") { fail bad(49) }
     let body = frame[d.consumed_bytes()..]
     d.parse_into(body, cbor.Options.deterministic())?
     let id = d.root()
+    let .Some(number) = d.get_text(id, body, "seq") else { fail bad(83) }
+    let .Some(seq) = d.as_u64(number) else { fail bad(83) }
+    if control || confirmation {
+        check_value(d, id, body)?
+        if seq == 0 || seq > 9007199254740991 || local >= 9007199254740991 { fail bad(83) }
+        let label = if account { "account" } else if confirmation { "sync" } else { "identity" }
+        let start = out.len()
+        append_control(d, body, label, legacy, true, mut local, mut out)?
+        if out.len() - start > fanout.LINE_LIMIT + 1 { fail bad(74) }
+    }
     if control {
         let did = std.bytes.to_str(text_field(d, id, body, "did")?) ?? fail bad(48)
-        let disk = !v.cache.is_empty() && did.starts_with("did:plc:") && did.len() == 32
-        if disk { cache_forget(v.cache, did, v.port) }
-        if v.heads.lookup(did) is .Some(h) {
-            h.expires = 0
-            v.heads.insert(did, h)
-        } else if disk {
-            // Force a network refresh even if unlink failed, including for a
-            // control received before this process saw the first commit.
-            if v.heads.len() >= 1000000 { fail bad(53) }
-            v.heads.insert(did, Head {})
+        validate_did(did)?
+        let active: Option<bool> = .None
+        if account {
+            let .Some(field) = d.get_text(id, body, "active") else { fail bad(84) }
+            active = d.as_bool(field)
+            if active.is_none() { fail bad(84) }
         }
-        return
+        let optional = if account { "status" } else { "handle" }
+        if d.get_text(id, body, optional) is .Some(field) {
+            let .Some(value) = d.as_str_bytes(field, body) else { fail bad(84) }
+            if !account && domain_suffix(value, false).is_none() { fail bad(84) }
+        }
+        return Proposal { did, seq, control: true, active }
     }
-    let repo = text_field(d, id, body, "repo")?
-    let did = std.bytes.to_str(repo) ?? fail bad(50)
+    let repo = text_field(d, id, body, if confirmation { "did" } else { "repo" })?
     let rev = text_field(d, id, body, "rev")?
-    let revision = std.bytes.to_str(rev) ?? fail bad(51)
-    let head = v.heads.lookup(did) ?? Head {}
-    if !head.rev.is_empty() {
-        if revision <= head.rev || !std.bytes.eq(link(d, id, body, "prevData")?, head.root.view_of())
-            || !std.bytes.eq(text_field(d, id, body, "since")?, std.bytes.of_str(head.rev).view_of()) { fail bad(52) }
-    } else if v.heads.len() >= 1000000 && !v.heads.contains(did) { fail bad(53) }
     let .Some(field) = d.get_text(id, body, "blocks") else { fail bad(54) }
     let .Some(car) = d.as_bytes(field, body) else { fail bad(55) }
-    let at: u64 = 0
-    let header = section(car, mut at)?
-    let h = cbor.Decoder.new(header, cbor.Options.deterministic())?
-    if h.map(header)? != .Some(2) || !std.bytes.eq(h.str_slice(header)?, b"roots") || h.array(header)? != .Some(1) { fail bad(56) }
-    let root = cid_link(mut h, header)?
-    if !std.bytes.eq(root, link(d, id, body, "commit")?) { fail bad(57) }
+    if confirmation {
+        // A known revision must still match the original commit exactly.
+        // A newer signed sync can only propose a replacement for a DID the
+        // operator has explicitly selected. It cannot authorize a rollback.
+        if !repair_did.is_empty() && std.bytes.eq(repo, repair_did) {
+            let old = heads.lookup(repair_did) ?? Head {}
+            if !old.inactive && std.bytes.cmp(old.rev, rev) is .Less {
+                if !heads.contains(repair_did) && heads.len() >= 1000000 { fail bad(53) }
+                if !valid_rev(rev) || car.len() > 10000 { fail bad(89) }
+                let timestamp = relay_time(text_field(d, id, body, "time")?, false, true)?
+                let root = diff.index_car(car)?
+                let next = Proposal { did: repair_did.clone(), seq, confirmation: true, repair_time: .Some(timestamp) }
+                read_commit(mut next, diff.block(car, root)?, repo, rev)?
+                next.head.rev = std.bytes.to_str(rev) ?? fail bad(51)
+                next.head.commit = root.to_vec()
+                return next
+            }
+        }
+        let (next, _) = inspect_commit(heads, mut diff, seq, repo, rev, car, b"", .None, b"", true)?
+        return next
+    }
+    let previous = d.get_text(id, body, "prevData")
+    // All eleven required fields and the optional prevData are checked
+    // individually. A larger map also carries unknown extension values.
+    if d.len(id) > (if previous.is_some() { 12 } else { 11 }) { check_value(d, id, body)? }
+    let .Some(flag) = d.get_text(id, body, "rebase") else { fail bad(86) }
+    let .Some(big) = d.get_text(id, body, "tooBig") else { fail bad(86) }
+    let .Some(blobs) = d.get_text(id, body, "blobs") else { fail bad(86) }
+    if d.as_bool(flag) != .Some(false) || d.as_bool(big) != .Some(false) || !(d.kind(blobs) is .Array) { fail bad(86) }
+    let iter = d.array_iter(blobs)
+    while iter.next(d) is .Some(blob) { let _ = data_link(d, blob, body)? }
+    let commit = link(d, id, body, "commit")?
+    let .Some(start) = d.get_text(id, body, "since") else { fail bad(79) }
+    let since: Option<[u8]> = if d.is_null(start) { .None } else { .Some(text_field(d, id, body, "since")?) }
+    let prev_data = if previous is .Some(node) && !d.is_null(node) { link(d, id, body, "prevData")? } else { b"" }
+    let (next, prior) = inspect_commit(heads, mut diff, seq, repo, rev, car, commit, since, prev_data, false)?
+    diff.read_changes(d, body, car, repo, rev, legacy, mut local, mut out)?
+    diff.prove(car, next.head.root.view_of(), prior)?
+    next
+}
+
+// A control may arrive before the first commit. Preserve inactivity across
+// identity notifications; only another account status can change it.
+priv fn observe_control(mut heads: Map<str, Head>, did: str, active: Option<bool>, disk: bool) fails { cbor.Error } {
+    if !heads.contains(did) {
+        if !disk && active != .Some(false) { return }
+        if heads.len() >= 1000000 { fail bad(53) }
+    }
+    let head = heads.lookup(did) ?? Head {}
+    head.expires = 0
+    head.key = .None
+    if active is .Some(value) { head.inactive = !value }
+    heads.insert(did.clone(), head)
+}
+
+priv fn Verifier.resolve(v: Verifier, did: str, rate: std.sync.Mutex<LookupRate>) -> Vec<u8>
+    needs { http.Client, std.sys.Clock } fails { cbor.Error } {
+    if (rate.with { mut r => r.ceiling != 0 }) { return adaptive_fetch(did, v.port, v.lookup_retries, 0, rate)?.bytes }
+    if v.lookup_retries == 0 { return fetch_document(did, v.port)? }
+    fetch_with_retries(did, v.port, v.lookup_retries)?
+}
+
+fn Verifier.verify(mut v: Verifier, ctx: secp256k1.Context, frame: [u8], document: Option<KeyDocument>,
+    mut state: Converter, mut resume: Resume, rate: std.sync.Mutex<LookupRate>)
+    needs { http.Client, Crypto, std.sys.Clock, std.os.Libc, secp256k1.Native } fails { cbor.Error } {
+    let Proposal { did, seq, head, control, active, unsigned, sig, confirmation, repair_time, unanchored } = inspect_frame(
+        v.heads, mut v.diff, frame, mut state.doc, state.legacy, mut state.seq, mut state.out, v.repair_did)?
+    if !resume.expected(seq) || (v.bootstrap.start != 0 && seq != resume.last + 1) { fail bad(83) }
+    // A DID absent from a bootstrap needs a genesis diff or full repair.
+    // An overlap is anchored by the exact snapshot at the other end.
+    if v.bootstrap.start != 0 && unanchored && !v.bootstrap.targets.contains(did) { fail bad(114) }
+    if control {
+        let disk = !v.cache.is_empty() && did.starts_with("did:plc:") && did.len() == 32
+        if disk { cache_forget(v.cache, did, v.port) }
+        observe_control(mut v.heads, did, active, disk || resume.durable)?
+        v.isolation.invalidate(did, seq)
+        let kind = if active == .Some(true) { fanout.HEAD_ACTIVE }
+            else if active == .Some(false) { fanout.HEAD_INACTIVE } else { fanout.HEAD_IDENTITY }
+        resume.prepare(seq, kind, did, head)
+        resume.accepted(seq)
+        return
+    }
+    if !v.isolation.targets.is_empty() && v.isolation.targets.contains(did) { fail bad(107) }
+    if !timely_revision(head.rev, std.sys.Clock.wall().ns) { fail bad(87) }
+    if repair_time is .Some(t) {
+        // Authenticate the relay's signed head *before* making a PDS request.
+        // The full repository must independently authenticate to that same
+        // head. Neither the marker nor any record is published on failure.
+        if !resume.durable || state.legacy || did != v.repair_did { fail bad(89) }
+        let doc = v.resolve(did, rate)?
+        let key = parse_document(ctx, did, doc.view_of(), v.port != 0)?
+        if !signed(ctx, key, unsigned.view_of(), sig) { fail bad(47) }
+        // A PDS normally serves its latest head. A saved CAR can repair an
+        // earlier signed sync without silently using today's repository.
+        let car = if v.repair_car.is_empty() { fetch_repository(did, doc.view_of(), v.port)? }
+            else { snapshot_file(v.repair_car, MAX_SNAPSHOT_BYTES) ?? fail bad(104) }
+        // The PDS may already be ahead. Reject a different root before
+        // indexing a large export. Only spend the remaining journal budget.
+        let at: u64 = 0
+        let root = car_root(section(car.view_of(), mut at)?)?
+        if !std.bytes.eq(root, head.commit.view_of()) { fail bad(105) }
+        let snapshot = signed_snapshot(ctx, did, car.view_of(), key, t, state.seq, fanout.MAX_FRAME_OUTPUT - state.out.len())?
+        if head.rev != snapshot.head.rev || head.commit != snapshot.head.commit || head.root != snapshot.head.root { fail bad(105) }
+        append_repair(mut state.out, snapshot.rows.view_of(), snapshot.count)?
+        state.seq += snapshot.count
+        if !v.cache.is_empty() { cache_forget(v.cache, did, v.port) }
+        resume.prepare(seq, fanout.HEAD_REPAIR, did, head)
+        v.heads.insert(did, head)
+        resume.accepted(seq)
+        return
+    }
     let now = std.sys.Clock.now()
-    let store = false
+    let fresh = false
     if document is .Some(doc) && doc.expires > now {
         if doc.did != did { fail bad(50) }
-        head.key = .Some(parse_document(ctx, did, doc.bytes.view_of())?)
+        head.key = .Some(parse_document(ctx, did, doc.bytes.view_of(), v.port != 0)?)
         head.expires = doc.expires
-        store = !doc.disk && !v.cache.is_empty()
+        fresh = !doc.disk
     } else if now >= head.expires {
-        // A warm key or disk hit can expire while waiting behind an earlier
-        // frame. Never extend its lifetime just because it was queued.
-        head.key = .Some(signing_key(ctx, did, v.port)?)
-        head.expires = now + 300000000000
+        head.key = .None
     }
-    // Converter.convert already checked every block CID in this same frame.
-    let .Some(key) = head.key else { fail bad(19) }
-    head.root = check_commit(ctx, record(car, root)?, repo, rev, key, head.commit.view_of())?
-    head.commit = root.to_vec()
-    let .Some(ops) = d.get_text(id, body, "ops") else { fail bad(58) }
-    let iter = d.array_iter(ops)
-    let paths = Set.new<str>()
-    while iter.next(d) is .Some(op) {
-        let path = text_field(d, op, body, "path")?
-        if !paths.insert(std.bytes.to_str(path) ?? fail bad(59)) { fail bad(60) }
-        if std.bytes.eq(text_field(d, op, body, "action")?, b"delete") {
-            prove(car, head.root.view_of(), path, b"")?
-        } else {
-            prove(car, head.root.view_of(), path, link(d, op, body, "cid")?)?
-        }
-    }
-    if store && document is .Some(doc) {
+    let valid = head.key is .Some(key) && signed(ctx, key, unsigned.view_of(), sig)
+    if !valid {
+        // Identity notifications are best-effort. An expired or mismatching
+        // cached key gets one new lookup. Never retry a fresh rejection or
+        // publish a new cache entry before validating this same commit.
+        if fresh { fail bad(47) }
+        let expires = std.sys.Clock.now() + PLC_TTL_NS
+        let bytes = v.resolve(did, rate)?
+        let replacement = parse_document(ctx, did, bytes.view_of(), v.port != 0)?
+        if !signed(ctx, replacement, unsigned.view_of(), sig) { fail bad(47) }
+        head.key = .Some(replacement)
+        head.expires = expires
+        if !v.cache.is_empty() { cache_store_until(v.cache, did, v.port, bytes.view_of(), expires) }
+    } else if fresh && !v.cache.is_empty() && document is .Some(doc) {
         cache_store_until(v.cache, did, v.port, doc.bytes.view_of(), doc.expires)
     }
-    head.rev = revision
+    resume.prepare(seq, if confirmation { fanout.HEAD_CONFIRM } else { fanout.HEAD_COMMIT }, did, head)
     v.heads.insert(did, head)
+    resume.accepted(seq)
 }

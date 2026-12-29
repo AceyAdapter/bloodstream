@@ -34,7 +34,7 @@ priv fn append_dag_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
 // Decoder.next checks primitive canonical encodings, sizes and UTF-8. Track
 // container depth and canonical string-key order here during the same pass.
 priv fn append_dag_value(
-    mut out: std.bytes.Bytes, mut d: cbor.Decoder, data: [u8], depth: u64,
+    mut out: std.bytes.Bytes, mut d: cbor.Decoder, data: [u8], depth: u64, collection: [u8],
 ) fails { cbor.Error } {
     let at = d.at()
     if depth >= DAG_MAX_DEPTH {
@@ -48,6 +48,11 @@ priv fn append_dag_value(
         .Map { len: .Some(count) } => {
             out.push_byte('{')
             let prev: [u8] = []
+            let typed = false
+            let blob = false
+            let ref_ok = false
+            let size_ok = false
+            let mime_ok = false
             for i in 0..count {
                 let key_at = d.at()
                 let key = d.str_slice(data)?
@@ -65,15 +70,41 @@ priv fn append_dag_value(
                 prev = key
                 append_string(mut out, key)
                 out.push_byte(':')
-                append_dag_value(mut out, mut d, data, depth + 1)?
+                if !collection.is_empty() && std.bytes.eq(key, b"$type") {
+                    if depth + 1 >= DAG_MAX_DEPTH { fail bad(92) }
+                    let name = d.str_slice(data)?
+                    if name.is_empty() || (depth == 0 && !std.bytes.eq(name, collection)) { fail bad(92) }
+                    append_string(mut out, name)
+                    typed = true
+                    blob = std.bytes.eq(name, b"blob")
+                    continue
+                }
+                let start = d.at()
+                append_dag_value(mut out, mut d, data, depth + 1, collection)?
+                if !collection.is_empty() {
+                    // Bytes and links have dedicated CBOR encodings. Literal
+                    // map keys would be ambiguous after conversion to JSON.
+                    if std.bytes.eq(key, b"$bytes") || std.bytes.eq(key, b"$link") { fail bad(93) }
+                    // In canonical order ref and size precede $type. The
+                    // value decoder already checked link and integer bounds.
+                    if std.bytes.eq(key, b"ref") {
+                        ref_ok = std.bytes.starts_with(data[start..d.at()], b"\xd8\x2a\x58\x25\x00\x01\x55")
+                    } else if std.bytes.eq(key, b"size") {
+                        size_ok = data[start] >> 5 == 0
+                    } else if std.bytes.eq(key, b"mimeType") {
+                        mime_ok = data[start] >> 5 == 3 && data[start] != 0x60
+                    }
+                }
             }
+            if depth == 0 && !collection.is_empty() && !typed { fail bad(92) }
+            if blob && !(ref_ok && size_ok && mime_ok) { fail bad(94) }
             out.push_byte('}')
         },
         .Array { len: .Some(count) } => {
             out.push_byte('[')
             for i in 0..count {
                 if i != 0 { out.push_byte(',') }
-                append_dag_value(mut out, mut d, data, depth + 1)?
+                append_dag_value(mut out, mut d, data, depth + 1, collection)?
             }
             out.push_byte(']')
         },
@@ -111,9 +142,15 @@ priv fn append_dag_value(
 
 // Append one complete record, retaining the caller's prefix on any error.
 fn append_record(mut out: std.bytes.Bytes, data: [u8]) fails { cbor.Error } {
+    append_typed_record(mut out, data, b"")?
+}
+
+// An empty collection selects ordinary schema-agnostic conversion. Strict
+// callers pass the already validated collection from the operation path.
+fn append_typed_record(mut out: std.bytes.Bytes, data: [u8], collection: [u8]) fails { cbor.Error } {
     let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
     let start = out.len()
     errdefer out.truncate(start)
-    append_dag_value(mut out, mut d, data, 0)?
+    append_dag_value(mut out, mut d, data, 0, collection)?
     d.expect_end()?
 }

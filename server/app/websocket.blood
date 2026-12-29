@@ -10,7 +10,8 @@ priv fn has_upgrade(value: str) -> bool {
     false
 }
 
-priv fn upgrade(mut c: Client, request: str, v2: bool, archive: Archive, codec: Codec) -> u16 fails { std.Malformed, std.NotFound } {
+priv fn upgrade(mut c: Client, request: str, v2: bool, archive: Archive, codec: Codec) -> u16
+    needs { std.sys.Clock } fails { std.Malformed, std.NotFound } {
     let lines = std.text.split(request, "\r\n")
     if lines.len() < 2 { return 400 }
     let start = std.text.split(lines[0], " ")
@@ -146,7 +147,7 @@ priv fn Client.controls(mut c: Client) {
     c.input.consume(at)
 }
 
-fn Client.receive(mut c: Client, v2: bool, archive: Archive, codec: Codec) -> bool needs { std.os.Libc } {
+fn Client.receive(mut c: Client, v2: bool, archive: Archive, codec: Codec) -> bool needs { std.os.Libc, std.sys.Clock } {
     let n = try { c.input.read_from_fd_upto(c.fd, 4096)? } catch {
         std.os.Errno { code } => { return code == std.os.EAGAIN }
     }

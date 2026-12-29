@@ -1,0 +1,69 @@
+namespace sieve
+
+const MAX_SNAPSHOT_BYTES: u64 = 67108864
+priv const MAX_SNAPSHOT_OUTPUT: u64 = 134217728
+
+struct Snapshot {
+    head: Head
+    rows: Vec<u8>
+    count: u64
+}
+
+// walk_mst checks the canonical layout of each node and visits its children in
+// key order. A diff can carry an undisclosed child by CID; a snapshot must
+// resolve every child and every value. Only paths must be unique: two keys
+// can refer to the same record, and both contribute to the output budget.
+priv fn snapshot_rows(tree: Diff, car: [u8], did: str, rev: str, time: RelayTime, start: u64, budget: u64)
+    -> Vec<u8> fails { cbor.Error } {
+    if start > 9007199254740991 || tree.current.len() > 9007199254740991 - start { fail bad(83) }
+    let keys = tree.keys.view_of()
+    let last: [u8] = []
+    let rows = std.bytes.Bytes.with_capacity(4096)
+    let line = std.bytes.Bytes.new()
+    for i in 0..tree.current.len() {
+        let item = tree.current[i]
+        let path = item.path.bytes(keys)
+        if !(std.bytes.cmp(last, path) is .Less) { fail bad(35) }
+        last = path
+        let span = record_span(tree, item.hash)?
+        // Each indexed span starts immediately after its verified binary CID.
+        let pos = span.start.to_u64()
+        line.clear()
+        append_commit(mut line, false, start + i + 1, did, time, rev, path, b"create",
+            car[pos - 36..pos], span.bytes(car), true)?
+        if line.len() > fanout.LINE_LIMIT + 1 || line.len() > budget - rows.len() { fail bad(74) }
+        rows.push_bytes(line.view_of())
+    }
+    rows.into_vec()
+}
+
+// A full CAR has no relay envelope or previous local head. Read the revision
+// from the root block, then use the relay's exact v3 decoder and signature
+// check. No rows or head escape until the entire repository has passed.
+priv fn signed_snapshot(ctx: secp256k1.Context, did: str, car: [u8], key: SigningKey, time: RelayTime,
+    start: u64, budget: u64) -> Snapshot needs { Crypto, secp256k1.Native, std.sys.Clock } fails { cbor.Error } {
+    if !std.bytes.eq(relay_time(time.utc, false, true)?.utc, time.utc) { fail bad(88) }
+    let tree = Diff { key_limit: MAX_SNAPSHOT_BYTES, allow_partial: false }
+    let root = index_blocks(mut tree, car, MAX_SNAPSHOT_BYTES)?
+    let commit = tree.block(car, root)?
+    if commit.len() > 10000 { fail bad(42) }
+    let doc = cbor.Doc.parse_with(commit, cbor.Options.deterministic())?
+    let rev = text_field(doc, doc.root(), commit, "rev")?
+    if !timely_revision(rev, std.sys.Clock.wall().ns) { fail bad(87) }
+    let next = Proposal { did: did.clone(), seq: 0 }
+    read_commit(mut next, commit, did, rev)?
+    if !signed(ctx, key, next.unsigned.view_of(), next.sig) { fail bad(47) }
+    next.head.rev = std.bytes.to_str(rev) ?? fail bad(51)
+    next.head.commit = root.to_vec()
+    walk_mst(mut tree, car, mst_hash(next.head.root.view_of())?, .None)?
+    let rows = snapshot_rows(tree, car, did, next.head.rev, time, start, budget)?
+    Snapshot { head: next.head, rows, count: tree.current.len() }
+}
+
+// The caller supplies the current DID document and observation time. The
+// document carries no cache expiry, so a later relay lookup must refresh it.
+fn verified_snapshot(ctx: secp256k1.Context, did: str, car: [u8], document: [u8], local: bool, time: RelayTime, start: u64)
+    -> Snapshot needs { Crypto, secp256k1.Native, std.sys.Clock } fails { cbor.Error } {
+    let key = parse_document(ctx, did, document, local)?
+    signed_snapshot(ctx, did, car, key, time, start, MAX_SNAPSHOT_OUTPUT)?
+}

@@ -1,0 +1,81 @@
+namespace sieve
+
+// Until the seal, a listed head may be ahead of the first commit replayed
+// for that DID. Keep the target separately while the ordinary verifier
+// walks the earlier chain. A revision comparison alone never closes a gap.
+struct BootstrapState {
+    start: u64 = 0
+    gap_after: u64 = 0
+    cutover: u64 = 0
+    listed: u64 = 0
+    overlaps: u64 = 0
+    eligible: Set<str> = Set.new()
+    targets: Map<str, Head> = Map.new()
+}
+
+fn BootstrapState.open(b: BootstrapState) -> bool { b.start != 0 && b.cutover == 0 }
+
+fn bootstrap_meta(kind: u8) -> bool {
+    kind == fanout.BOOT_BEGIN || kind == fanout.BOOT_SEAL || kind == fanout.BOOT_INACTIVE || kind == fanout.BOOT_SNAPSHOT
+}
+
+fn BootstrapState.audit(b: BootstrapState) -> str {
+    if b.start == 0 { return "" }
+    ",\"bootstrap_watermark\":${b.start},\"bootstrap_repositories\":${b.listed},\"cutover\":${b.cutover},\"overlap_commits\":${b.overlaps},\"gap_after\":${b.gap_after}"
+}
+
+fn BootstrapState.metadata(mut b: BootstrapState, data: [u8], last: u64, seq: u64, kind: u8)
+    -> bool fails { cbor.Error } {
+    if kind == fanout.BOOT_BEGIN {
+        b.start = seq
+        b.gap_after = std.bytes.load_u64_be(data, 17)
+        return true
+    }
+    if kind == fanout.BOOT_SEAL {
+        if !b.open() || seq <= b.start || !b.targets.is_empty() || b.listed == 0
+            || b.listed != std.bytes.load_u64_be(data, 17) { fail bad(91) }
+        b.cutover = seq
+        b.eligible = Set.new()
+        return true
+    }
+    if kind == fanout.BOOT_SNAPSHOT || kind == fanout.BOOT_INACTIVE {
+        if !b.open() || seq != b.start { fail bad(91) }
+    } else {
+        if kind == fanout.BOOT_OVERLAP && !b.open() { fail bad(91) }
+        if b.open() && (kind == fanout.HEAD_RECOVERED || kind == fanout.HEAD_QUARANTINE || kind == fanout.HEAD_REPAIR) { fail bad(91) }
+        if b.start != 0 && kind != fanout.HEAD_RECOVERED && seq != last + 1 { fail bad(91) }
+    }
+    false
+}
+
+fn BootstrapState.begin_overlap(mut b: BootstrapState, mut heads: Map<str, Head>, did: str, rev: str)
+    fails { cbor.Error } {
+    if b.targets.contains(did) { return }
+    if !b.eligible.remove(did) { fail bad(114) }
+    let .Some(head) = heads.remove(did) else { fail bad(114) }
+    if head.inactive || rev > head.rev { fail bad(114) }
+    b.targets.insert(did.clone(), head)
+}
+
+fn BootstrapState.overlap(mut b: BootstrapState, did: str, current: Head) fails { cbor.Error } {
+    let .Some(target) = b.targets.get_view(did) else { fail bad(114) }
+    if current.rev > target.rev { fail bad(114) }
+    if current.rev == target.rev {
+        if current.commit != target.commit || current.root != target.root { fail bad(114) }
+        let _ = b.targets.remove(did)
+    }
+    b.overlaps += 1
+}
+
+fn Resume.boundary(mut r: Resume, kind: u8, value: u64) {
+    r.prepare(r.last, kind, "", Head {})
+    r.packet.push_u64_be(value)
+    r.packet.put_u32_be(4, 25)
+}
+
+fn Resume.stage(mut r: Resume, mut writer: fanout.BootstrapWriter, fd: std.os.Fd, rows: [u8], count: u64)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    r.packet.put_u32_be(16, count.to_u32())
+    writer.append(fd, r.packet.view_of()[4..], rows)?
+    r.restored += count
+}

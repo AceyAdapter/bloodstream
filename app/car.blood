@@ -1,7 +1,7 @@
 namespace sieve
 
-// A CAR section length cannot exceed the 2 MB commit limit. Four unsigned
-// varint bytes suffice. Never advance the cursor past the input slice.
+// Four unsigned varint bytes suffice for both the 2 MB relay limit and
+// 64 MiB repository exports. Never advance past the input slice.
 fn section(data: [u8], mut at: u64) -> [u8] from { data } fails { cbor.Error } {
     let length: u64 = 0
     for i in 0..4 {
@@ -10,7 +10,7 @@ fn section(data: [u8], mut at: u64) -> [u8] from { data } fails { cbor.Error } {
         at += 1
         length |= (byte & 127).to_u64() << (i * 7)
         if byte < 128 {
-            if length == 0 || length > data.len() - at { fail bad(at) }
+            if byte == 0 || length > data.len() - at { fail bad(at) }
             let start = at
             at += length
             return data[start..at]
@@ -19,25 +19,40 @@ fn section(data: [u8], mut at: u64) -> [u8] from { data } fails { cbor.Error } {
     fail bad(at)
 }
 
-// Check every block once, including the commit and MST nodes. Hashing the
-// record a second time when writing its already-verified CID is unnecessary.
+priv fn repo_block(cid: [u8]) -> bool {
+    std.bytes.starts_with(cid, b"\x01\x71\x12\x20") || std.bytes.starts_with(cid, b"\x01\x55\x12\x20")
+}
+
+// Only the first root identifies the commit. CARv1 permits additional roots.
+fn car_root(header: [u8]) -> [u8] from { header } fails { cbor.Error } {
+    let d = cbor.Decoder.new(header, cbor.Options.deterministic())?
+    if d.map(header)? != .Some(2) || !std.bytes.eq(d.str_slice(header)?, b"roots") { fail bad(0) }
+    let .Some(n) = d.array(header)? else { fail bad(0) }
+    if n == 0 || n > header.len() / 41 { fail bad(0) }
+    let first = cid_link(mut d, header)?
+    for _ in 1..n {
+        if d.tag(header)? != 42 { fail bad(0) }
+        let cid = d.bytes_slice(header)?
+        if cid.len() != 37 || cid[0] != 0 || !repo_block(cid[1..]) { fail bad(0) }
+    }
+    if !std.bytes.eq(d.str_slice(header)?, b"version") || d.u64(header)? != 1 { fail bad(0) }
+    d.expect_end()?
+    first
+}
+
+fn check_block(block: [u8], at: u64) fails { cbor.Error } {
+    if block.len() < 36 || !repo_block(block) || (block.len() == 36 && block[1] == 0x71) { fail bad(at) }
+    if !std.bytes.eq(block[4..36], std.crypto.sha256(block[36..])) { fail bad(at) }
+}
+
+// Conversion without verification needs the hashes but no tree index.
 fn check_car(car: [u8]) fails { cbor.Error } {
     if car.len() > 2000000 { fail bad(0) }
     let at: u64 = 0
-    let header = section(car, mut at)?
-    if header[0] >> 5 != 5 { fail bad(0) }
-    let d = cbor.Decoder.new(header, cbor.Options.deterministic())?
-    if d.map(header)? != .Some(2) || !std.bytes.eq(d.str_slice(header)?, b"roots")
-        || d.array(header)? != .Some(1) || d.tag(header)? != 42 { fail bad(0) }
-    let root = d.bytes_slice(header)?
-    if root.len() != 37 || !std.bytes.starts_with(root, b"\x00\x01\x71\x12\x20")
-        || !std.bytes.eq(d.str_slice(header)?, b"version") || d.u64(header)? != 1 { fail bad(0) }
-    d.expect_end()?
+    let _ = car_root(section(car, mut at)?)?
     while at < car.len() {
         let block = section(car, mut at)?
-        if block.len() <= 36 || !std.bytes.starts_with(block, b"\x01\x71\x12\x20") { fail bad(at) }
-        let digest = std.crypto.sha256(block[36..])
-        if !std.bytes.eq(block[4..36], digest) { fail bad(at) }
+        check_block(block, at)?
     }
 }
 
@@ -50,7 +65,7 @@ fn record(car: [u8], cid: [u8]) -> [u8] from { car } fails { cbor.Error } {
     if header[0] >> 5 != 5 { fail bad(0) }
     while at < car.len() {
         let block = section(car, mut at)?
-        if block.len() <= 36 { fail bad(at) }
+        if block.len() < 36 { fail bad(at) }
         if std.bytes.starts_with(block, cid) { return block[36..] }
     }
     fail bad(at)

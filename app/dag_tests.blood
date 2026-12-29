@@ -90,3 +90,16 @@ test "DAG limits depth including the root and leaf" {
     data.push_byte(0x80)
     assert (try append_record(mut out, data.view_of())) is .Err(e) && e.fault is .DepthLimit
 }
+
+test "typed records bind only their root type and roll back rejected output" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("prefix")
+    let data = b"\xa2\x61x\xa1\x65$type\x65a.b.d\x65$type\x65a.b.c"
+    assert (try append_typed_record(mut out, data, b"a.b.d")) is .Err
+    assert (try append_typed_record(mut out, b"\xa1\x61x\xa1\x65$type\x65a.b.c", b"a.b.c")) is .Err
+    assert std.bytes.eq(out.view_of(), b"prefix")
+    let before = std.perf.heap_allocs()
+    append_typed_record(mut out, data, b"a.b.c")?
+    assert std.perf.heap_allocs() == before
+    assert std.bytes.eq(out.view_of(), b"prefix{\"x\":{\"$type\":\"a.b.d\"},\"$type\":\"a.b.c\"}")
+}

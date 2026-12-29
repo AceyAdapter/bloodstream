@@ -1,0 +1,163 @@
+{
+  "expected": 7139,
+  "servers": {
+    "bloodstream": {
+      "event_count": 7139,
+      "cursor_gaps": 0,
+      "reversed_in_commit": 0,
+      "reversed_in_repository": 0,
+      "events_fully_delivered_before_cut": 7138,
+      "events_fully_delivered_after_cut": 1,
+      "events_overlapping_cut": 0,
+      "last_receipt_relative_to_cut_ms": 16.972,
+      "delivery_counts": {
+        "dispatch": {
+          "over_10ms": 5967406,
+          "over_50ms": 677807,
+          "over_100ms": 431910,
+          "over_250ms": 226523,
+          "over_500ms": 30883,
+          "over_1000ms": 0,
+          "over_2000ms": 0
+        },
+        "arrival": {
+          "over_10ms": 6171563,
+          "over_50ms": 1890435,
+          "over_100ms": 821442,
+          "over_250ms": 384509,
+          "over_500ms": 57208,
+          "over_1000ms": 0,
+          "over_2000ms": 0
+        }
+      },
+      "time_between_first_and_last_ms": {
+        "median": 13.228,
+        "p95": 82.169,
+        "p99": 319.279,
+        "max": 370.837
+      }
+    },
+    "go": {
+      "event_count": 7139,
+      "cursor_gaps": 0,
+      "reversed_in_commit": 0,
+      "reversed_in_repository": 0,
+      "events_fully_delivered_before_cut": 7138,
+      "events_fully_delivered_after_cut": 1,
+      "events_overlapping_cut": 0,
+      "last_receipt_relative_to_cut_ms": 23.909,
+      "delivery_counts": {
+        "dispatch": {
+          "over_10ms": 6210535,
+          "over_50ms": 515083,
+          "over_100ms": 419518,
+          "over_250ms": 306794,
+          "over_500ms": 183533,
+          "over_1000ms": 0,
+          "over_2000ms": 0
+        },
+        "arrival": {
+          "over_10ms": 6562814,
+          "over_50ms": 1627308,
+          "over_100ms": 777967,
+          "over_250ms": 465790,
+          "over_500ms": 200842,
+          "over_1000ms": 4945,
+          "over_2000ms": 0
+        }
+      },
+      "time_between_first_and_last_ms": {
+        "median": 8.737,
+        "p95": 145.734,
+        "p99": 437.0,
+        "max": 518.908
+      }
+    },
+    "zig": {
+      "event_count": 7139,
+      "cursor_gaps": 0,
+      "reversed_in_commit": 0,
+      "reversed_in_repository": 0,
+      "events_fully_delivered_before_cut": 7135,
+      "events_fully_delivered_after_cut": 4,
+      "events_overlapping_cut": 0,
+      "last_receipt_relative_to_cut_ms": 451.871,
+      "delivery_counts": {
+        "dispatch": {
+          "over_10ms": 7132989,
+          "over_50ms": 6975771,
+          "over_100ms": 6535293,
+          "over_250ms": 4808457,
+          "over_500ms": 2206081,
+          "over_1000ms": 344820,
+          "over_2000ms": 39296
+        },
+        "arrival": {
+          "over_10ms": 7133491,
+          "over_50ms": 6991378,
+          "over_100ms": 6651452,
+          "over_250ms": 4955721,
+          "over_500ms": 2272845,
+          "over_1000ms": 360138,
+          "over_2000ms": 40622
+        }
+      },
+      "time_between_first_and_last_ms": {
+        "median": 59.101,
+        "p95": 111.861,
+        "p99": 179.778,
+        "max": 246.067
+      }
+    }
+  },
+  "problems": [],
+  "common": 7139,
+  "first_to_receive": {
+    "bloodstream": 4402,
+    "go": 2684,
+    "zig": 51,
+    "tie": 2
+  },
+  "first_go_minus_bloodstream_ms": {
+    "median": 1.734,
+    "p95": 77.716,
+    "p99": 422.988,
+    "max": 619.989
+  },
+  "first_zig_minus_bloodstream_ms": {
+    "median": 321.635,
+    "p95": 770.447,
+    "p99": 1630.72,
+    "max": 1947.048
+  },
+  "last_to_receive": {
+    "bloodstream": 3652,
+    "go": 3485,
+    "zig": 0,
+    "tie": 2
+  },
+  "last_go_minus_bloodstream_ms": {
+    "median": 0.312,
+    "p95": 165.246,
+    "p99": 433.587,
+    "max": 476.442
+  },
+  "last_zig_minus_bloodstream_ms": {
+    "median": 367.708,
+    "p95": 755.539,
+    "p99": 1412.41,
+    "max": 1834.155
+  },
+  "dispatch_rotation_counts": {
+    "0": 2100,
+    "1": 2099,
+    "2": 2099
+  },
+  "shared_preparation_event_ms": {
+    "median": 0.172,
+    "p95": 64.738,
+    "p99": 296.274,
+    "max": 602.373
+  },
+  "ok": true
+}

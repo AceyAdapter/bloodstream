@@ -22,37 +22,6 @@ priv fn cache_name(cache: str, did: str, port: u64) -> Option<str> {
 
 priv fn cache_invalid() -> std.os.Errno { std.os.Errno { code: std.os.EINVAL } }
 
-// Walk one component per openat: O_NOFOLLOW on a whole path would still
-// follow intermediate links and even a final link with a trailing slash.
-priv fn cache_dir(cache: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
-    // Linux O_PATH needs only search access to ancestors, including /.
-    let flags = std.os.o_directory() | std.os.o_nofollow() | if std.os.linux() { 0x200000 } else { std.os.O_RDONLY }
-    let root = std.os.open(if cache.starts_with("/") { "/" } else { "." }, flags, 0u32)?
-    let dir = std.os.DirFd.from_raw(std.os.into_raw(move root))
-    for part in std.text.split(cache, "/") {
-        if part.is_empty() || part == "." { continue }
-        let next = try { dir.open_at_bytes(std.bytes.of_str(part).view_of(), flags, 0u32)? } catch {
-            std.os.Errno { code } => {
-                dir.close_quiet()
-                fail std.os.Errno { code }
-            }
-        }
-        dir.close_quiet()
-        dir = std.os.DirFd.from_raw(std.os.into_raw(move next))
-    }
-    defer dir.close_quiet()
-    let st = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
-    if std.os.current_euid() != .Some(std.sys.stat_uid(st)) || (std.sys.stat_mode(st) & 0o7777) != 0o700 {
-        fail cache_invalid()
-    }
-    dir.open_dir_at_nofollow(".")?
-}
-
-priv fn cache_file(st: std.sys.CStat) -> bool {
-    std.sys.stat_meta(st).kind is .File && std.sys.stat_nlink(st) == 1
-        && std.os.current_euid() == .Some(std.sys.stat_uid(st)) && (std.sys.stat_mode(st) & 0o7777) == 0o600
-}
-
 // CLOCK_MONOTONIC is shared across processes on Linux. Also bound the
 // lifetime by elapsed wall time (including suspend) and file age. Touching
 // or copying a file can never extend the two checksummed timestamps.
@@ -65,15 +34,15 @@ priv fn cache_deadline(saved: u64, wall: u64, modified: i64, now: u64, utc: i64)
 
 priv fn read_document(cache: str, name: str, did: str, port: u64) -> CachedDocument
     needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
-    let dir = cache_dir(cache)?
+    let dir = fanout.private_dir(cache)?
     defer dir.close_quiet()
-    if !cache_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail cache_invalid() }
+    if !fanout.private_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail cache_invalid() }
     let fd = dir.open_at_bytes(std.bytes.of_str(name).view_of(),
         std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
     defer std.os.close_quiet(move fd)
     let st = fd.fstat()?
     let meta = std.sys.stat_meta(st)
-    if !cache_file(st) || meta.len <= PLC_HEADER + 32 || meta.len > PLC_HEADER + PLC_MAX_BYTES + 32 {
+    if !fanout.private_file(st) || meta.len <= PLC_HEADER + 32 || meta.len > PLC_HEADER + PLC_MAX_BYTES + 32 {
         fail cache_invalid()
     }
     let buf = std.bytes.Bytes.with_capacity(meta.len)
@@ -102,14 +71,26 @@ fn cache_lookup(cache: str, did: str, port: u64) -> Option<CachedDocument> needs
     .Some(read_document(cache, name, did, port) ?? return .None)
 }
 
+// A filename and private permissions alone do not identify a cache entry.
+// In particular, never rename over or unlink a user's archive if they chose
+// the same name and directory. Damaged entries with our magic can be replaced.
+priv fn cache_target(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if !fanout.private_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { return false }
+    let fd = dir.open_at_bytes(std.bytes.of_str(name).view_of(),
+        std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+    defer std.os.close_quiet(move fd)
+    let header = [0u8; 8]
+    fanout.private_file(fd.fstat()?) && fd.read(mut header)? == 8 && std.bytes.eq(header, b"BLDPLC01")
+}
+
 priv fn write_document(cache: str, name: str, did: str, port: u64, bytes: [u8], saved: u64)
     needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
     let wall = std.sys.Clock.wall().ns
     let now = std.sys.Clock.now()
     if saved == 0 || saved > now || now - saved >= PLC_TTL_NS || wall <= 0 || wall.to_u64() <= now - saved { return }
-    let dir = cache_dir(cache)?
+    let dir = fanout.private_dir(cache)?
     defer dir.close_quiet()
-    let safe = try { cache_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) } catch {
+    let safe = try { cache_target(dir, name)? } catch {
         std.os.Errno { code } => code == std.os.ENOENT
     }
     if !safe { return }
@@ -126,7 +107,7 @@ priv fn write_document(cache: str, name: str, did: str, port: u64, bytes: [u8], 
     errdefer { let _ = try dir.unlink_at(tmp, 0) }
     {
         errdefer std.os.close_quiet(move fd)
-        if !cache_file(fd.fstat()?) { fail cache_invalid() }
+        if !fanout.private_file(fd.fstat()?) { fail cache_invalid() }
         std.os.write_all(fd, data.view_of())?
         std.os.write_all(fd, std.crypto.sha256(data.view_of()))?
     }
@@ -146,10 +127,9 @@ fn cache_store_until(cache: str, did: str, port: u64, bytes: [u8], expires: u64)
 
 fn cache_forget(cache: str, did: str, port: u64) needs { std.os.Libc } {
     let .Some(name) = cache_name(cache, did, port) else { return }
-    let dir = cache_dir(cache) ?? return
+    let dir = fanout.private_dir(cache) ?? return
     defer dir.close_quiet()
-    let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return
-    if !cache_file(st) { return }
+    if !(cache_target(dir, name) ?? false) { return }
     dir.unlink_at(name, 0) ?? return
     dir.sync() ?? return
 }

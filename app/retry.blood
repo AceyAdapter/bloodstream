@@ -1,0 +1,121 @@
+namespace sieve
+
+priv const MAX_LOOKUP_RETRIES: u64 = 3
+priv const MAX_RETRY_NS: u64 = 5_000_000_000
+
+// No hint adds no delay. An ambiguous, invalid or excessive hint stops the
+// feed: clamping it or using the ordinary backoff could retry too early.
+priv fn retry_after_ns(headers: http.ClientHeaders, now: std.time.Timestamp) -> Option<u64> {
+    let count: u64 = 0
+    for field in headers.entries() {
+        if field.name.eq_ignore_ascii_case("Retry-After") { count += 1 }
+    }
+    if count == 0 { return .Some(0) }
+    if count != 1 { return .None }
+    let .Some(raw) = headers.get("Retry-After") else { return .None }
+    if http.parse_retry_after_secs(raw) is .Some(seconds) {
+        if seconds > MAX_RETRY_NS / 1_000_000_000 { return .None }
+        return .Some(seconds * 1_000_000_000)
+    }
+    let .Some(date) = http.parse_date_at(raw, now) else { return .None }
+    if date.ns <= now.ns { return .Some(0) }
+    let ns = date.ns.to_u64().wrapping_sub(now.ns.to_u64())
+    if ns > MAX_RETRY_NS { return .None }
+    .Some(ns)
+}
+
+// Separate open from body reads. A truncated body must never turn a known
+// rejection (including a 429 with a long delay) into a retryable transport
+// error. Probe one extra byte at the limit, as Client.execute does.
+priv fn lookup_body(mut body: http.BodyHandle, limit: u64) -> Vec<u8>
+    needs { http.Client } fails { cbor.Error } {
+    let out: Vec<u8> = []
+    loop {
+        let remaining = limit - out.len()
+        let ask = std.num.min(remaining + 1, http.CLIENT_READ_CHUNK_BYTES)
+        let chunk = http.Client.read_body(mut body, ask) ?? fail bad(11)
+        if chunk.data.len() > remaining { fail bad(13) }
+        out.push_bytes(chunk.data.view_of())
+        if chunk.done { return out }
+        if chunk.data.is_empty() { fail bad(11) }
+    }
+}
+
+priv fn temporary_status(status: u16) -> bool {
+    status == 429 || status == 502 || status == 503 || status == 504
+}
+
+priv fn retry_delay(status: u16, headers: http.ClientHeaders, backoff: u64)
+    -> Option<u64> needs { std.sys.Clock } {
+    let floor = retry_after_ns(headers, std.sys.Clock.wall()) ?? return .None
+    // Throttles wait at least 1, 2, 4 seconds even with a zero hint.
+    .Some(std.num.max(floor, if status == 429 { backoff * 4 } else { backoff }))
+}
+
+// Serial mode and direct refreshes. Parsing and signature verification
+// happen once, outside the retry loop.
+priv fn fetch_with_retries(did: str, port: u64, retries: u64) -> Vec<u8>
+    needs { http.Client, std.sys.Clock } fails { cbor.Error } {
+    let req = document_request(did, port)?
+    let left = std.num.min(retries, MAX_LOOKUP_RETRIES)
+    let backoff: u64 = 250_000_000
+    loop {
+        if std.tasks.scope_cancelled() { fail bad(11) }
+        let result = try http.Client.open(req)
+        let delay = match move result {
+            .Err(err) => {
+                if left == 0 || !(err is .Request) || !err.is_retryable() { fail bad(11) }
+                backoff
+            },
+            .Ok(opened) => {
+                let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+                defer http.Client.close_body_quiet(move body)
+                let bytes = lookup_body(mut body, req.max_response_bytes)?
+                if status == 200 { return bytes }
+                if left == 0 || !temporary_status(status) { fail bad(12) }
+                retry_delay(status, headers, backoff) ?? fail bad(12)
+            }
+        }
+        left -= 1
+        backoff *= 2
+        if std.tasks.scope_cancelled() { fail bad(11) }
+        let start = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.nanos(delay))
+        if std.sys.Clock.now() - start < delay { fail bad(11) }
+    }
+}
+
+test "identity Retry-After rejects ambiguous or excessive waits without clipping" {
+    let now = std.time.Timestamp { ns: 500_000_000 }
+    let headers = http.ClientHeaders.new()
+    assert retry_after_ns(headers, now) == .Some(0)
+    headers.set("retry-after", "5")?
+    assert retry_after_ns(headers, now) == .Some(MAX_RETRY_NS)
+    headers.set("Retry-After", "Thu, 01 Jan 1970 00:00:03 GMT")?
+    assert retry_after_ns(headers, now) == .Some(2_500_000_000)
+    headers.set("Retry-After", "Thu, 01 Jan 1970 00:00:00 GMT")?
+    assert retry_after_ns(headers, now) == .Some(0)
+    for raw in ["", "6", "-1", "3.5", "0, 1", "18446744073709551616", "Thu, 01 Jan 1970 00:00:06 GMT"] {
+        headers.set("Retry-After", raw)?
+        assert retry_after_ns(headers, now).is_none()
+    }
+    headers.set_bytes("Retry-After", b"\xff")?
+    assert retry_after_ns(headers, now).is_none()
+    headers.append("retry-AFTER", "0")?
+    assert retry_after_ns(headers, now).is_none()
+}
+
+test "identity retries stop at TLS, address policy and cancellation failures" {
+    let url = "https://alice.example.org/.well-known/did.json"
+    for err in [http.RequestError.Tls { kind: .BadCert, detail: "untrusted" },
+        http.RequestError.PrivateAddress { host: "alice.example.org", addr: "127.0.0.1" },
+        http.RequestError.Cancelled] {
+        provide { std.sys.Clock.Live, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_error(.Get, .Url { url: url.clone() }, err.clone())
+            assert (try fetch_with_retries("did:web:alice.example.org", 0, 3)) is .Err
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 1 && requests[0].url == url
+            assert requests[0].timeout.total_ms == 5000 && requests[0].max_response_bytes == 65536
+        }
+    }
+}

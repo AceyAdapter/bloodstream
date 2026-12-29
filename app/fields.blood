@@ -8,13 +8,38 @@ fn valid_rev(rev: [u8]) -> bool {
     true
 }
 
+// A TID has a microsecond timestamp followed by ten clock-ID bits. Compare
+// the timestamp with our wall clock, never with the relay's unsigned time.
+fn timely_revision(rev: [u8], wall_ns: i64) -> bool {
+    if !valid_rev(rev) || wall_ns < 0 { return false }
+    let micros: u64 = 0
+    for c in rev[..11] {
+        let value = if c <= '7' { c - '2' } else { c - 'a' + 6 }
+        micros = (micros << 5) | value.to_u64()
+    }
+    micros <= wall_ns.to_u64() / 1000 + 300000000
+}
+
+test "revision drift allows five minutes, excluding the clock ID" {
+    let limit: i64 = 1759218304441599000
+    assert timely_revision(b"3lzzzzzzzzzzz", limit)
+    assert timely_revision(b"3lzzzzzzzzz22", limit)
+    assert !timely_revision(b"3lzzzzzzzzz22", limit - 1)
+    assert !timely_revision(b"jzzzzzzzzzzzz", std.i64.MAX)
+    assert !timely_revision(b"2222222222222", -1)
+    assert !timely_revision(b"2222222222221", limit)
+}
+
 priv fn letter(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// Follow the NSID grammar, with Jetstream segment's 255-byte field limit.
+// The wire and both Bloodstream archive formats carry the full path.
+// NSID (317), slash, record key (512) fit below the MST's 1024-byte cap.
+const MAX_PATH: u64 = 317 + 1 + 512
+
 fn valid_collection(name: [u8]) -> bool {
-    if name.len() < 5 || name.len() > 255 || !letter(name[0]) { return false }
+    if name.len() < 5 || name.len() > 317 || !letter(name[0]) { return false }
     let start: u64 = 0
     let dots: u64 = 0
     let hyphen = false
@@ -38,7 +63,7 @@ fn valid_collection(name: [u8]) -> bool {
 }
 
 fn valid_key(key: [u8]) -> bool {
-    if key.len() == 0 || key.len() > 255 || std.bytes.eq(key, b".") || std.bytes.eq(key, b"..") { return false }
+    if key.len() == 0 || key.len() > 512 || std.bytes.eq(key, b".") || std.bytes.eq(key, b"..") { return false }
     for c in key {
         if !letter(c) && !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != '_' && c != '~' && c != ':' { return false }
     }

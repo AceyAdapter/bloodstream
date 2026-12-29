@@ -1,0 +1,32 @@
+namespace fanout
+
+// Shared by the verifier's key cache and the resumable archive. Linux
+// O_PATH only needs search permission on each parent. Walk one component
+// per openat so symlinks in the middle of the path cannot redirect writes.
+pub fn private_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.o_directory() | std.os.o_nofollow() | if std.os.linux() { 0x200000 } else { std.os.O_RDONLY }
+    let root = std.os.open(if path.starts_with("/") { "/" } else { "." }, flags, 0u32)?
+    let dir = std.os.DirFd.from_raw(std.os.into_raw(move root))
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || part == "." { continue }
+        let next = try { dir.open_at_bytes(std.bytes.of_str(part).view_of(), flags, 0u32)? } catch {
+            std.os.Errno { code } => {
+                dir.close_quiet()
+                fail std.os.Errno { code }
+            }
+        }
+        dir.close_quiet()
+        dir = std.os.DirFd.from_raw(std.os.into_raw(move next))
+    }
+    defer dir.close_quiet()
+    let st = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    if std.os.current_euid() != .Some(std.sys.stat_uid(st)) || (std.sys.stat_mode(st) & 0o7777) != 0o700 {
+        fail invalid()
+    }
+    dir.open_dir_at_nofollow(".")?
+}
+
+pub fn private_file(st: std.sys.CStat) -> bool {
+    std.sys.stat_meta(st).kind is .File && std.sys.stat_nlink(st) == 1
+        && std.os.current_euid() == .Some(std.sys.stat_uid(st)) && (std.sys.stat_mode(st) & 0o7777) == 0o600
+}

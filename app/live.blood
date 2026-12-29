@@ -14,37 +14,93 @@ priv const WINDOW_BYTES: u64 = 4194304
 @derive(Copy)
 priv enum ConnectionEnd { Limit, Disconnected, Rejected }
 
+// Joining a bulk request exposes every HTTP status at once. Stop read-ahead
+// on any failure (including a rate limit), but still process the successful
+// prefix in relay order before reporting the rejecting frame.
+priv fn batch_ok(results: [Result<http.ClientResponse, http.ClientError>]) -> bool {
+    for item in results {
+        let .Ok(response) = item else { return false }
+        if response.status != 200 { return false }
+    }
+    true
+}
+
 priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut state: Converter,
-    mut gate: Verifier, ctx: secp256k1.Context, verify: bool, workers: u64, limit: u64, mut count: u64, mut resume: Resume)
+    mut gate: Verifier, ctx: secp256k1.Context, verify: bool, workers: u64, limit: u64, mut count: u64, mut resume: Resume,
+    rate: std.sync.Mutex<LookupRate>)
     -> ConnectionEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc,
         Crypto, secp256k1.Native, http.Client, std.tasks.Tasks }
     fails { std.sys.IoError, http.WsConnError } {
     let port = gate.port
+    let fetches = std.sync.Channel.new<RepairPlan>(1)
+    let replacements = std.sync.Channel.new<RepairResult>(1)
+    defer std.sync.Channel.release(move fetches)
+    defer std.sync.Channel.release(move replacements)
+    let adaptive = rate.with { mut r => r.ceiling != 0 }
+    let retries = gate.lookup_retries
     scope {
         // Start sparse PLC lookups immediately. Under backlog the same HTTP
         // reactor multiplexes the rest of the window in a single batch.
         let jobs: Vec<std.tasks.Task<KeyDocument, cbor.Error>> = []
-        defer { for job in move jobs { job.cancel() } }
+        let repairs: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if gate.isolation.automatic { repairs.push(fork { repair_worker(fetches, replacements, port, rate) }) }
+        defer {
+            fetches.close()
+            replacements.close()
+            for job in move repairs { job.cancel() }
+        }
+        let repairing = false
+        let idle_until: u64 = 0
+        defer {
+            if adaptive && !jobs.is_empty() { stop_lookups(rate, 0) }
+            for job in move jobs { job.cancel() }
+        }
         let frames = std.VecDeque.with_capacity<PendingFrame>(workers)
         let requests: Vec<http.ClientRequest> = []
+        // A completed HTTP batch is still speculative. Keep its frames at
+        // the front while starting the next window, then verify in order.
+        let resolved: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        let expires: u64 = 0
+        let refill_until: u64 = 0
         let pending = Set.new<str>()
         let buffered: u64 = 0
         let end: Option<ConnectionEnd> = .None
         let error: Option<http.WsConnError> = .None
         let barrier = false
         while limit == 0 || count < limit {
+            if gate.isolation.automatic {
+                if repairing && replacements.try_recv() is .Ok(reply) {
+                    gate.finish_repair(reply.plan, reply.result, mut state, mut resume, mut child)?
+                    repairing = false
+                }
+                if !repairing && gate.next_repair() is .Some(plan) {
+                    let request = plan.clone()
+                    if !(fetches.try_send(move request) is .Ok) { return .Rejected }
+                    repairing = true
+                }
+            }
             let waiting = !frames.is_empty()
+            if adaptive && waiting && frames.len() >= lookup_width(rate) { barrier = true }
             // A ready head can be verified now, even when later requests
             // have been queued. A batch-only head still needs its HTTP pass.
             let blocked = frames.front() is .Some(first) && !first.lookup.is_empty()
                 && (!first.async_lookup || !jobs[0].is_finished())
-            if end is .None && !barrier && (!waiting || blocked)
-                && frames.len() < workers && buffered < WINDOW_BYTES && (limit == 0 || count + frames.len() < limit) {
-                let deadline = std.sys.Clock.now() + if waiting { 1000000 } else { 30000000000 }
+            if end is .None && !barrier && (!waiting || blocked) && frames.len() - resolved.len() < workers
+                && buffered < WINDOW_BYTES && (limit == 0 || count + frames.len() < limit)
+                && (resolved.is_empty() || std.sys.Clock.now() < refill_until) {
+                let deadline = if !resolved.is_empty() { refill_until }
+                    else { std.sys.Clock.now() + if waiting { 1000000 } else { 30000000000 } }
+                if !waiting && gate.isolation.automatic && !gate.isolation.targets.is_empty() {
+                    if idle_until == 0 { idle_until = deadline }
+                    deadline = std.num.min(idle_until, std.sys.Clock.now() + if repairing { 25000000 } else { 250000000 })
+                }
                 let event: Option<http.WsEvent> = try { socket.next_event(deadline)? } catch {
                     reason => {
+                        if !waiting && idle_until > deadline && reason is http.WsConnError.Transport(http.FetchError.Timeout {}) {
+                            continue
+                        }
                         if waiting && reason is http.WsConnError.Transport(http.FetchError.Timeout {}) {
-                            if requests.is_empty() { continue }
+                            if requests.is_empty() && resolved.is_empty() { continue }
                             barrier = true
                             continue
                         }
@@ -52,6 +108,7 @@ priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut
                         .None
                     }
                 }
+                idle_until = 0
                 match move event {
                     .Some(.Message(.Binary(bytes))) => {
                         buffered += bytes.len()
@@ -63,7 +120,18 @@ priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut
                             } else { cache_lookup(gate.cache, did, port) }
                             if hit is .Some(entry) {
                                 frame.document = .Some(KeyDocument { did: did.clone(), bytes: entry.bytes, expires: entry.expires, disk: true })
-                            } else if jobs.len() < 6 && requests.is_empty() && did.len() == 32 && did.starts_with("did:plc:") {
+                            } else if adaptive {
+                                let index = count + frames.len() + 1
+                                rate.with { mut r => r.names.insert(index, did.clone()) }
+                                jobs.push(fork { adaptive_document(port, retries, index, rate)? })
+                                frame.lookup = did.clone()
+                                frame.async_lookup = true
+                            } else if gate.lookup_retries != 0 {
+                                // Resolve at the head in verify(), just like a
+                                // refresh. No speculative jobs can race a throttle.
+                                barrier = true
+                            } else if jobs.len() < (if resolved.is_empty() { 6 } else { 1 })
+                                && requests.is_empty() && did.len() == 32 && did.starts_with("did:plc:") {
                                 let raw: [u8] = did
                                 let a = std.bytes.load_u64_be(raw, 8)
                                 let b = std.bytes.load_u64_be(raw, 16)
@@ -76,6 +144,10 @@ priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut
                                 requests.push(req)
                             }
                         }
+                        // A cached key (including a duplicate DID) may need
+                        // a synchronous refresh inside verify. Drain earlier
+                        // lookups first and never speculate past that frame.
+                        if adaptive && !frame.async_lookup { barrier = true }
                         frames.push_back(move frame)
                         if did.is_empty() { barrier = true }
                         continue
@@ -91,46 +163,71 @@ priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut
             }
             // Start bulk I/O before draining the early lookups. This lets
             // clients receive verified frames while later responses arrive.
-            if !requests.is_empty() { barrier = true }
+            let refill = !barrier && end.is_none() && buffered < WINDOW_BYTES
+                && (limit == 0 || count + frames.len() < limit)
+            if !requests.is_empty() || !resolved.is_empty() { barrier = true }
             scope {
                 let bulk: Vec<std.tasks.Task<Vec<Result<http.ClientResponse, http.ClientError>>, std.tasks.NoError>> = []
-                let results: Vec<Result<http.ClientResponse, http.ClientError>> = []
-                let expires = std.sys.Clock.now() + 300000000000
+                let next_expiry = std.sys.Clock.now() + PLC_TTL_NS
                 if !requests.is_empty() { bulk.push(fork { http.Client.execute_all(requests.view_of(), workers) }) }
                 defer { for job in move bulk { job.cancel() } }
                 // A failure never publishes that frame or anything after it.
-                while frames.pop_front() is .Some(frame) {
+                while frames.front() is .Some(first) {
+                    if resolved.is_empty() && !first.async_lookup && !first.lookup.is_empty() && bulk.try_pop() is .Some(job) {
+                        resolved = job.join_ok()
+                        resolved.reverse()
+                        expires = next_expiry
+                        // Only overlap an all-cold suffix. A cached key can
+                        // need a blocking refresh; a control ends read-ahead.
+                        // Cap the entire refill at one millisecond on sparse
+                        // streams, even if the relay keeps trickling frames.
+                        if refill && resolved.len() == frames.len() && batch_ok(resolved.view_of()) {
+                            barrier = false
+                            refill_until = std.sys.Clock.now() + 1000000
+                            break
+                        }
+                    }
+                    let .Some(frame) = frames.pop_front() else { return .Rejected }
                     buffered -= frame.bytes.len()
-                    if !resume.accept(frame.bytes.view_of()) { return .Rejected }
+                    if !verify && !resume.accept(frame.bytes.view_of()) { return .Rejected }
                     count += 1
                     state.out.clear()
+                    let before = state.seq
                     try {
-                        state.convert(frame.bytes.view_of())?
                         if verify {
                             let document = frame.document
                             if !frame.lookup.is_empty() { let _ = pending.remove(frame.lookup) }
+                            // A disk hit also reserved the DID. Overlapping
+                            // windows can keep the queue nonempty indefinitely.
+                            else if document is .Some(cached) { let _ = pending.remove(cached.did) }
                             if frame.async_lookup {
                                 let .Some(job) = jobs.try_remove(0) else { fail bad(11) }
                                 document = .Some(job.join()?)
                             } else if !frame.lookup.is_empty() {
-                                if bulk.try_pop() is .Some(job) {
-                                    results = job.join_ok()
-                                    // Pop in request order without shifting every remaining reply.
-                                    results.reverse()
-                                }
-                                let .Some(.Ok(resp)) = results.try_pop() else { fail bad(11) }
+                                let .Some(.Ok(resp)) = resolved.try_pop() else { fail bad(11) }
                                 if resp.status != 200 { fail bad(12) }
                                 document = .Some(KeyDocument { did: frame.lookup, bytes: resp.body, expires })
                             }
-                            gate.verify(ctx, frame.bytes.view_of(), document, mut state.doc)?
-                        }
+                            gate.verify(ctx, frame.bytes.view_of(), document, mut state, mut resume, rate)?
+                        } else { state.convert(frame.bytes.view_of())? }
                     } catch {
                         cbor.Error { at, fault } => {
-                            std.sys.Stdio.eprintln("bloodstream: rejected frame $count, verification=$verify, $fault at $at")
-                            return .Rejected
+                            if (adaptive && stopped(rate)) || !gate.isolate(frame.bytes.view_of(), mut state, before, mut resume, at) {
+                                resume.flush(mut child)?
+                                if resume.durable && (expired_cursor(frame.bytes.view_of()) ?? false) {
+                                    std.sys.Stdio.eprintln("bloodstream: OutdatedCursor at ${resume.last}; history unavailable. To accept a gap use --verify --init-resume --archive NEW --bootstrap --recover-expired OLD")
+                                }
+                                std.sys.Stdio.eprintln("bloodstream: rejected frame $count, verification=$verify, $fault at $at")
+                                return .Rejected
+                            }
                         }
                     }
-                    if !state.out.is_empty() { child.write_all(state.out.view_of())? }
+                    // Never hold the prefix across a socket read or a
+                    // pending directory response, including the first bulk
+                    // join. Cached keys may also require a blocking refresh.
+                    let ready = barrier && frames.front() is .Some(next) && !next.lookup.is_empty()
+                        && (if next.async_lookup { jobs[0].is_finished() } else { !resolved.is_empty() })
+                    resume.send(mut child, state.out.view_of(), state.seq - before, ready)?
                     if !barrier { break }
                 }
             }
@@ -144,53 +241,118 @@ priv fn read_connection(mut socket: http.WsConn, mut child: std.sys.IoChild, mut
 // Use a second instance of the same executable to keep subscriber I/O and
 // durable writes off the relay reader's event loop. Pipe backpressure is bounded.
 priv fn stream_feed(mut socket: http.WsConn, mut child: std.sys.IoChild, legacy: bool, verify: bool,
-    port: u64, limit: u64, cache: str, workers: u64, reconnect: bool)
+    limit: u64, workers: u64, mut gate: Verifier, mut resume: Resume, adaptive: bool)
     -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc,
         Crypto, secp256k1.Native, http.Client, std.tasks.Tasks, std.sys.TlsRoots, http.HostLookup }
     fails { std.sys.IoError, http.WsConnError } {
     let state = Converter.new("", legacy)
+    state.seq = resume.restored
     let ctx = secp256k1.Context.open() ?? return 1
     defer ctx.close()
-    let gate = Verifier { port, cache: cache.clone() }
     let count: u64 = 0
-    let resume = Resume { enabled: reconnect, port }
+    let rate = std.sync.Mutex.new(LookupRate.new(if adaptive { workers } else { 0 }))
+    defer { let _ = std.sync.Mutex.into_inner(move rate) }
+    rate.with { mut r => r.isolate = gate.isolation.enabled }
     loop {
         let end: ConnectionEnd = try {
-            read_connection(mut socket, mut child, mut state, mut gate, ctx, verify, workers, limit, mut count, mut resume)?
+            read_connection(mut socket, mut child, mut state, mut gate, ctx, verify, workers, limit, mut count, mut resume, rate)?
         } catch {
             http.WsConnError.Transport(err) => {
-                if !reconnect { fail http.WsConnError.Transport(err) }
+                if !resume.enabled { fail http.WsConnError.Transport(err) }
                 .Disconnected
             },
             other => fail other
         }
         if end is .Limit { return 0 }
-        if end is .Rejected || !resume.redial(mut socket)? { return 1 }
+        if end is .Rejected || !resume.enabled { return 1 }
+        if resume.durable {
+            child.write_all(b"\x00\x00\x00\x00")?
+            if !resume.acknowledged(mut child)? { return 1 }
+        }
+        if !resume.redial(mut socket)? { return 1 }
     }
 }
 
 fn serve_feed(args: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process,
-        std.sys.TlsRoots, http.HostLookup, std.os.Libc, std.tasks.Tasks, Crypto, secp256k1.Native } fails { std.sys.IoError } {
+        std.sys.TlsRoots, http.HostLookup, std.os.Libc, std.tasks.Tasks, Crypto, secp256k1.Native, fanout.Poll } fails { std.sys.IoError } {
     let command = std.sys.command("/proc/self/exe")
     command.args.push("fanout")
     let verify = false
     let reconnect = false
+    let durable = false
+    let create = false
+    let archive = false
+    let archive_path = ""
+    let bootstrap = false
+    let recover = ""
+    let downloads: u64 = 0
+    let max_bytes: u64 = 0
     let legacy = false
+    let repair_did = ""
+    let repair_car = ""
+    let isolation = Isolation {}
+    let quarantine_limit = false
     let cache = ""
     let workers: u64 = 0
+    let retries: Option<u64> = .None
+    let adaptive = false
     let port: u64 = 0
     let limit: u64 = 0
     let i: u64 = if !args.is_empty() && args[0] == "serve" { 1 } else { 0 }
     while i < args.len() {
         let arg = args[i].clone()
         if arg == "--verify" { verify = true }
+        else if arg == "--bootstrap" && !bootstrap { bootstrap = true }
+        else if arg == "--recover-expired" && recover.is_empty() && i + 1 < args.len() {
+            i += 1
+            if args[i].is_empty() || args[i].starts_with("--") { return 2 }
+            recover = args[i].clone()
+        } else if arg == "--bootstrap-workers" && downloads == 0 && i + 1 < args.len() {
+            i += 1
+            downloads = std.num.parse_u64(args[i]) ?? return 2
+            if downloads == 0 || downloads > 4 { return 2 }
+        }
         else if arg == "--reconnect" { reconnect = true }
+        else if arg == "--resume" || arg == "--init-resume" {
+            if durable { return 2 }
+            durable = true
+            create = arg == "--init-resume"
+        }
         else if arg == "--legacy" { legacy = true }
-        else if arg == "--key-cache" && i + 1 < args.len() {
+        else if arg == "--isolate-repos" || arg == "--auto-repair" {
+            if isolation.enabled { return 2 }
+            isolation.enabled = true
+            isolation.automatic = arg == "--auto-repair"
+        } else if arg == "--max-quarantined" && i + 1 < args.len() {
+            i += 1
+            if quarantine_limit { return 2 }
+            quarantine_limit = true
+            isolation.limit = std.num.parse_u64(args[i]) ?? return 2
+            if isolation.limit == 0 || isolation.limit > 4096 { return 2 }
+        }
+        else if arg == "--repair-sync" && i + 1 < args.len() {
+            if !repair_did.is_empty() { return 2 }
+            i += 1
+            validate_did(args[i]) ?? return 2
+            repair_did = args[i].clone()
+        } else if arg == "--repair-car" && i + 1 < args.len() {
+            i += 1
+            if !repair_car.is_empty() || args[i].is_empty() || args[i].starts_with("--") { return 2 }
+            repair_car = args[i].clone()
+        } else if arg == "--key-cache" && i + 1 < args.len() {
             i += 1
             if args[i].is_empty() || args[i].starts_with("--") { return 2 }
             cache = args[i].clone()
+        } else if arg == "--adaptive-lookups" {
+            if adaptive { return 2 }
+            adaptive = true
+        } else if arg == "--lookup-retries" && i + 1 < args.len() {
+            i += 1
+            if retries.is_some() || args[i].len() != 1 { return 2 }
+            let n = std.num.parse_u64(args[i]) ?? return 2
+            if n > MAX_LOOKUP_RETRIES { return 2 }
+            retries = .Some(n)
         } else if arg == "--compress" {
             command.args.push("--dictionary")
             command.args.push("target/v2.zdict")
@@ -205,30 +367,111 @@ fn serve_feed(args: Vec<str>) -> u8
                 if n > MAX_LOOKUPS { return 2 }
                 workers = n
             } else { limit = n }
+        } else if arg == "--archive-max-bytes" && i + 1 < args.len() && max_bytes == 0 {
+            i += 1
+            max_bytes = std.num.parse_u64(args[i]) ?? return 2
+            if max_bytes < 8 { return 2 }
+            command.args.push(arg)
+            command.args.push(args[i].clone())
         } else if (arg == "--port" || arg == "--limit" || arg == "--archive" || arg == "--dictionary") && i + 1 < args.len() {
             i += 1
-            if args[i].is_empty() { return 2 }
+            if args[i].is_empty() || args[i].starts_with("--") { return 2 }
+            if arg == "--archive" {
+                if archive { return 2 }
+                archive = true
+                archive_path = args[i].clone()
+            }
             command.args.push(arg)
             command.args.push(args[i].clone())
         } else {
-            std.sys.Stdio.eprintln("usage: bloodstream [serve] [--port N] [--verify [--key-cache DIR] [--lookup-workers 1..64]] [--reconnect] [--archive FILE] [--compress | --dictionary FILE] [--limit N] [--legacy] [--count N]")
+            std.sys.Stdio.eprintln("usage: bloodstream [serve] [--port N] [--verify [--key-cache DIR] [--lookup-workers 1..64] [--lookup-retries 0..3] [--adaptive-lookups]] [--reconnect] [--archive FILE [--init-resume | --resume] [--repair-sync DID [--repair-car FILE]]] [--compress | --dictionary FILE] [--limit N] [--legacy] [--count N]")
+            std.sys.Stdio.eprintln("  --lookup-retries defaults to 0; positive values serialize lookups unless --adaptive-lookups is set.")
+            std.sys.Stdio.eprintln("  --adaptive-lookups shares rate limits across concurrent lookups and defaults to 2 retries.")
+            std.sys.Stdio.eprintln("  --isolate-repos | --auto-repair [--max-quarantined 1..4096] requires a verified resumable archive.")
+            std.sys.Stdio.eprintln("  --verify --init-resume --archive NEW --bootstrap [--bootstrap-workers 1..4] [--recover-expired OLD] starts a new snapshot archive; recovery explicitly accepts missing history.")
+            std.sys.Stdio.eprintln("       $BACKFILL_USAGE")
+            std.sys.Stdio.eprintln("       bloodstream audit-archive FILE [--local PORT] | audit-diffs")
+            std.sys.Stdio.eprintln("       --archive-max-bytes N stops before exceeding the archive size limit")
+            std.sys.Stdio.eprintln("       $COMPACT_USAGE")
             return if arg == "--help" { 0 } else { 2 }
         }
         i += 1
     }
-    if !verify && (!cache.is_empty() || workers != 0) { return 2 }
+    if (quarantine_limit && !isolation.enabled) || (isolation.enabled && (!durable || !repair_did.is_empty())) { return 2 }
+    if !verify && (!cache.is_empty() || workers != 0 || retries.is_some() || adaptive) { return 2 }
+    if !repair_car.is_empty() && repair_did.is_empty() {
+        std.sys.Stdio.eprintln("bloodstream: --repair-car requires --repair-sync DID")
+        return 2
+    }
+    if !repair_did.is_empty() && !durable {
+        std.sys.Stdio.eprintln("bloodstream: --repair-sync requires --init-resume or --resume")
+        return 2
+    }
+    if max_bytes != 0 && (!archive || legacy || (durable && max_bytes < 40)) { return 2 }
+    let restore = (verify || max_bytes != 0) && archive
+    if !bootstrap && (!recover.is_empty() || downloads != 0) { return 2 }
+    if bootstrap && (!create || !verify || !archive || legacy || !repair_did.is_empty() || archive_path == recover
+        || (retries ?? 0) != 0 || adaptive || isolation.enabled) {
+        std.sys.Stdio.eprintln("bloodstream: --bootstrap requires --verify --archive NEW --init-resume without isolation, repair or adaptive retries")
+        return 2
+    }
+    if durable {
+        if !verify || !archive || legacy {
+            std.sys.Stdio.eprintln("bloodstream: --init-resume and --resume require --verify and a private v2 --archive FILE")
+            return 2
+        }
+        command.args.push(if create && !bootstrap { "--new-verified-source" } else { "--verified-source" })
+        command.args.push(relay_url(port))
+    } else if restore {
+        command.args.push("--report-sequence")
+    }
     if !legacy { command.args.push("--v2") }
     let local = port != 0
+    let lookup_retries = retries ?? (if adaptive { 2u64 } else { 0u64 })
+    if lookup_retries != 0 && !adaptive { workers = 1 }
     if workers == 0 { workers = if local { 32 } else { 8 } }
+    let cutover: u64 = 0
+    if bootstrap {
+        if downloads == 0 { downloads = 2 }
+        downloads = std.num.min(downloads, workers)
+        cutover = try {
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: local, allow_private_ips: local,
+                max_conns_per_host: downloads, max_idle_total: 0, max_idle_per_host: 0 }) } {
+                run_bootstrap(archive_path, recover, port, downloads, max_bytes)?
+            }
+        } catch {
+            cbor.Error { at, .. } => {
+                std.sys.Stdio.eprintln("bloodstream: bootstrap rejected: ${bootstrap_failure(at)} ($at); no live handoff")
+                return 1
+            },
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("bloodstream: bootstrap archive failure (errno $code)"); return 1 },
+            http.WsConnError.Protocol(reason) => { std.sys.Stdio.eprintln("bloodstream: bootstrap protocol failure: $reason"); return 1 },
+            http.WsConnError.Transport(reason) => { std.sys.Stdio.eprintln("bloodstream: bootstrap transport failure: $reason"); return 1 }
+        }
+    }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+        stdin: .Pipe, stdout: if restore { .Capture } else { .Inherit }, stderr: .Inherit, own_group: false, reset_sigpipe: true
     })?
+    let gate = Verifier { port, cache, repair_did, repair_car, lookup_retries, isolation }
+    let resume = Resume { enabled: reconnect, durable, port }
+    if restore && (!(resume.restore(mut child, mut gate) ?? false)
+        || (bootstrap && (resume.last != cutover || gate.bootstrap.cutover != cutover))) {
+        std.sys.Stdio.eprintln("bloodstream: cannot open verified archive; check creation mode, source, format, lock and permissions")
+        child.abort()
+        return 1
+    }
+    if !bootstrap && gate.bootstrap.gap_after != 0 { report_gap(gate.bootstrap.gap_after, gate.bootstrap.start) }
     let status: u8 = try {
-        let socket = http.WsConn.connect(relay_url(port), [], .None, relay_config(port))?
+        let socket = initial_relay(mut resume, adaptive)?
         defer socket.close(http.WsClose.normal(), 500)
-        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: local, allow_private_ips: local,
-            max_conns_per_host: workers, max_idle_total: workers, max_idle_per_host: workers }) } {
-            stream_feed(mut socket, mut child, legacy, verify, port, limit, cache, workers, reconnect)?
+        // The reactor can silently resend a GET on a stale pooled socket.
+        // Use fresh connections when enforcing an explicit retry budget.
+        let idle = if lookup_retries == 0 && !adaptive { workers } else { 0 }
+        // Most directory responses fit in 2 KiB including their HTTP head.
+        // This controls the first read, not the 64 KiB document limit.
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: local, allow_private_ips: local, read_chunk_bytes: 2048,
+            max_conns_per_host: workers, max_idle_total: idle, max_idle_per_host: idle }) } {
+            stream_feed(mut socket, mut child, legacy, verify, limit, workers, mut gate, mut resume, adaptive)?
         }
     } catch {
         http.WsConnError.Protocol(reason) => { std.sys.Stdio.eprintln("bloodstream: $reason"); 1 },

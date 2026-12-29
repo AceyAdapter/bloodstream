@@ -1,6 +1,6 @@
 # Jetstream offline conversion baseline
 
-From the Bloodstream root (see [server comparison](../SERVERS.md) for live benchmarks):
+From the Bloodstream root (see [benchmarks](../benchmarks/README.md) for the live sample and server comparisons):
 
 ```sh
 comparison/build
@@ -17,6 +17,20 @@ install Go 1.27.5 first. All generated files live in `comparison/.cache/`.
 With a populated cache, `GOPROXY=off comparison/build` rebuilds offline.
 The built executable `.cache/jetstream-replay` can run independently; set
 `GOMAXPROCS=1` to match the default wrapper. No relay connection is opened.
+
+## Jetstream client interoperability
+
+Run `make test-client` from the project root after `make test`. The first
+build needs the Go modules and toolchain described above. The test itself
+uses only loopback. The [Go program](subscriber/main.go) imports the
+unmodified v0.4.9 Jetstream client. The [fixture](../server/jetstream-client.mjs)
+starts a verified Bloodstream server, checks the client's decoded events
+against independent CAR and AT Protocol decoders, then reconnects with
+sequence and timestamp cursors. It checks dictionary negotiation, filters,
+account and identity events, edits and deletes. This covers the tested
+live subscription API; it does not exercise Jetstream's bulk archive API.
+
+## Conversion input
 
 Input is a sequence of **u32 big-endian length + binary subscribeRepos
 message** pairs, 1 byte to 4 MiB per message. The runner keeps the capture

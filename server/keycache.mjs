@@ -6,16 +6,18 @@ import {once} from 'node:events'
 import {chmodSync,closeSync,existsSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,
   readFileSync,readdirSync,rmSync,statSync,symlinkSync,unlinkSync,utimesSync,writeFileSync} from 'node:fs'
 import {createServer} from 'node:http'
-import {join,resolve} from 'node:path'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
 import {cidForLex,encode} from '@atproto/lex-cbor'
 import {CarBufferWriter} from '@ipld/car'
 import {WebSocketServer} from 'ws'
+import {commitFields,ordered,synthetic,service} from './signed-fixture.mjs'
 
 // First synthetic commit from verification.mjs, with a fixed public key and
 // low-S signature. Reconstruct the CAR independently of the Blood verifier.
 const did = 'did:plc:'+'a'.repeat(24)
 const publicKeyMultibase = 'zQ3shWu4AoRLpm2y16CmAQUUin4rPKp6yspcS9i9RJ3egj3GV'
-const doc = {id:did,verificationMethod:[{id:'#atproto',controller:did,type:'Multikey',publicKeyMultibase}]}
+const doc = {id:did,service,verificationMethod:[{id:'#atproto',controller:did,type:'Multikey',publicKeyMultibase}]}
 const sig = Buffer.from('3z/+GOTtaMtyZd3oPuoH0AG7FUjII9a+/h6mQvBe6OQ2LJCYwUPgMuyAji1wdYSAR71HkHAbKdK7nGepQxskTw==','base64')
 const path = 'app.bsky.feed.post/0', rev = '3lzzzzzzzzzza', time = '2026-01-01T00:00:00Z'
 const record = {$type:'app.bsky.feed.post',text:'version 0'}
@@ -29,19 +31,19 @@ for (const [key,value] of [[commit,signed],[data,node],[cid,record]]) {
   writer.write({cid:key,bytes:encode(value)})
 }
 const wire = (t,body)=>Buffer.concat([encode({op:1,t}),encode(body)])
-const frame = wire('#commit',{seq:1,repo:did,rev,since:null,prevData:null,commit,blocks:writer.close(),
+const frame = wire('#commit',{...commitFields,seq:1,repo:did,rev,since:null,prevData:null,commit,blocks:writer.close(),
   ops:[{path,action:'create',cid}],time})
 const control = t=>wire(t,{did,time,seq:2,active:true})
 
-const root = mkdtempSync(resolve('target/keycache-'))
+const root = mkdtempSync(join(tmpdir(),'bloodstream-keycache-'))
 const cache = join(root,'private')
-let batch, lookups, available
+let batch, lookups, available, resolveDocument
 const http = createServer((req,res)=>{
   assert.equal(req.url,`/${did}`)
   lookups++
   if (!available) return res.writeHead(503).end()
   res.setHeader('Content-Type','application/json')
-  res.end(JSON.stringify(doc))
+  res.end(JSON.stringify(resolveDocument(lookups)))
 })
 const ws = new WebSocketServer({server:http})
 ws.on('connection', socket=>batch.forEach(b=>socket.send(b)))
@@ -50,9 +52,10 @@ await once(http,'listening')
 const port = http.address().port
 const name = `local-${port}-${did}`
 const file = join(cache,name)
-async function run(expected, {dir=cache, frames=[frame], offline=false, rejected=false}={}) {
+async function run(expected, {dir=cache, frames=[frame], offline=false, rejected=false, directory=()=>doc}={}) {
   batch = frames
   available = !offline
+  resolveDocument = directory
   lookups = 0
   const args = ['serve','--local',String(port),'--port','0','--count',String(batch.length),'--verify']
   if (dir) args.push('--key-cache',dir)
@@ -101,7 +104,7 @@ try {
   }
   const broken = Buffer.from(original)
   broken[broken.length-1] ^= 1
-  for (const bytes of [broken,original.subarray(0,80),Buffer.alloc(65536+97)]) {
+  for (const bytes of [broken,original.subarray(0,80),Buffer.concat([original,Buffer.alloc(65536)])]) {
     writeFileSync(file,bytes)
     await run(1)
   }
@@ -135,6 +138,14 @@ try {
   await run(1)
   assert(lstatSync(file).isFIFO())
   unlinkSync(file)
+  for(const other of [Buffer.of(),Buffer.from('BLDSTRM2'),Buffer.from('BLDSTRM3'),Buffer.from('unrelated private file')]) {
+    writeFileSync(file,other,{mode:0o600})
+    await run(1)
+    assert.deepEqual(readFileSync(file),other)
+    await run(0,{frames:[control('#identity')]})
+    assert.deepEqual(readFileSync(file),other)
+    unlinkSync(file)
+  }
   await run(1)
   chmodSync(file,0o644)
   await run(1)
@@ -146,10 +157,33 @@ try {
     await run(0,{frames:[control(kind)]})
     assert(!existsSync(file))
     await run(1)
-    await run(1,{frames:[control(kind),frame]})
+    await run(1,{frames:ordered(control(kind),frame)})
     await run(0,{offline:true})
   }
   assert.deepEqual(readdirSync(cache),[name])
+
+  // The first record and data root are the same as the static fixture.
+  // The next two commits have a new signing key and nullable signed prev.
+  const rotated=new Map()
+  const {frames}=await synthetic(rotated)
+  const newer=rotated.get(did)
+  assert.notEqual(newer.verificationMethod[0].publicKeyMultibase,publicKeyMultibase)
+  const oldCache=readFileSync(file)
+  // Stale disk hit, but the directory still supplies the old key or is
+  // unavailable. One attempt only, no publication of an unverified key.
+  await run(1,{frames:[frames[2]],rejected:true})
+  await run(1,{frames:[frames[2]],offline:true,rejected:true})
+  assert.deepEqual(readFileSync(file),oldCache)
+  await run(1,{frames:[frames[2]],directory:()=>newer})
+  assert.deepEqual(JSON.parse(readFileSync(file).subarray(64,-32)),newer)
+  await run(0,{frames:[frames[2],frames[4]],offline:true})
+  // A warm memory hit can also go stale without an identity event.
+  unlinkSync(file)
+  await run(2,{frames:[frame,frames[2],frames[4]],directory:n=>n===1?doc:newer})
+  await run(0,{frames:[frames[2]],offline:true})
+  // A first, uncached failure is conclusive: no second attempt.
+  await run(1,{frames:[frame],dir:null,directory:()=>newer,rejected:true})
+  console.log('Signing key rotation: refreshed a stale memory or disk key once, preserved the cache after mismatch or outage.')
   console.log('PLC cache: verified restart reuse, invalidation, TTL, checksum, namespace, atomic replacement and safe path handling.')
 } finally {
   ws.clients.forEach(s=>s.terminate())

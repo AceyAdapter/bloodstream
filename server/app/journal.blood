@@ -1,0 +1,396 @@
+namespace fanout
+
+// BLDSTRM3 is opt-in. One transaction contains exactly one verified relay
+// frame: its head update and zero or more ordinary BLDSTRM2 rows. Only the
+// writer holds the file lock. Never advance a cursor in a separate file.
+pub const HEAD_COMMIT: u8 = 1
+pub const HEAD_IDENTITY: u8 = 2
+pub const HEAD_INACTIVE: u8 = 3
+pub const HEAD_ACTIVE: u8 = 4
+pub const HEAD_CONFIRM: u8 = 5
+// An opt-in repair stores a signed sync marker and all replacement creates
+// together. Its byte ceiling is the same as a regular transaction.
+pub const HEAD_REPAIR: u8 = 6
+// A quarantine advances only the relay cursor. A background replacement
+// commits at the existing cursor and refers to the earlier rejected frame.
+pub const HEAD_QUARANTINE: u8 = 7
+pub const HEAD_RECOVERED: u8 = 8
+// Begin and seal delimit the initial inventory and its verified overlap.
+pub const BOOT_BEGIN: u8 = 9
+pub const BOOT_SNAPSHOT: u8 = 10
+pub const BOOT_INACTIVE: u8 = 11
+pub const BOOT_OVERLAP: u8 = 12
+pub const BOOT_SEAL: u8 = 13
+pub const MAX_REPAIR_EVENTS: u64 = 32768
+pub const MAX_FRAME_OUTPUT: u64 = 16777216
+pub const MAX_UPDATE: u64 = 17 + 261 + 8 + 85
+priv const MAX_PACKET: u64 = 4 + MAX_UPDATE + MAX_FRAME_OUTPUT
+priv const MAX_TRANSACTION: u64 = MAX_PACKET + 200 * 48 + 48
+
+struct Journal {
+    source: str = ""
+    create: bool = false
+    last: u64 = 0
+    gap_after: u64 = 0
+    digest: [u8; 32] = [0; 32]
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    checkpoint: Checkpoint = Checkpoint {}
+}
+
+// u32 size (including itself), u64 relay sequence, u32 local event count,
+// u8 kind, DID bytes, and for commits or repairs: revision, data CID, commit CID.
+pub fn valid_update(data: [u8], last: u64) -> bool {
+    if data.len() <= 17 || data.len() > MAX_UPDATE || std.bytes.load_u32_be(data, 0).to_u64() != data.len() { return false }
+    let seq = std.bytes.load_u64_be(data, 4)
+    let count = std.bytes.load_u32_be(data, 12)
+    if seq == 0 || seq > 9007199254740991 { return false }
+    let kind = data[16]
+    if kind == BOOT_BEGIN { return last == 0 && count == 0 && data.len() == 25 && std.bytes.load_u64_be(data, 17) < seq }
+    if kind == BOOT_SEAL { return seq == last && count == 0 && data.len() == 25 }
+    if kind == BOOT_SNAPSHOT { return seq == last && count <= MAX_REPAIR_EVENTS && data.len() > 102 && data.len() <= 363 }
+    if kind == BOOT_INACTIVE { return seq == last && count == 0 && data.len() <= 17 + 261 }
+    if kind == BOOT_OVERLAP { return last != 0 && seq == last + 1 && count == 0 && data.len() > 102 && data.len() <= 363 }
+    if data[16] == HEAD_RECOVERED {
+        if seq != last || count == 0 || count > MAX_REPAIR_EVENTS || data.len() <= 17 + 93 { return false }
+        let source = std.bytes.load_u64_be(data, data.len() - 93)
+        return source > 0 && source <= seq
+    }
+    if seq <= last || data.len() > 17 + 261 + 85 { return false }
+    if data[16] == HEAD_QUARANTINE { return count == 0 && data.len() > 17 + 49 && data.len() <= 17 + 261 + 49 }
+    if data[16] == HEAD_REPAIR { return count >= 1 && count <= MAX_REPAIR_EVENTS && data.len() > 17 + 85 }
+    if data[16] == HEAD_COMMIT { return count <= 200 && data.len() > 17 + 85 }
+    data[16] >= HEAD_IDENTITY && data[16] <= HEAD_CONFIRM && count == 1 && data.len() <= 17 + 261
+}
+
+// Prefix the hash input with the previous digest without storing it twice.
+// Total length includes the 32-byte trailer and excludes this scratch prefix.
+fn Journal.begin(mut j: Journal, update: [u8], first: u64) fails { std.os.Errno } {
+    if !valid_update(update, j.last) { fail invalid() }
+    if update[16] == BOOT_BEGIN { j.gap_after = std.bytes.load_u64_be(update, 17) }
+    j.tx.clear()
+    j.tx.push_bytes(j.digest)
+    j.tx.push_u64_be(0)
+    j.tx.push_u64_be(first)
+    j.tx.push_bytes(update)
+}
+
+fn Journal.finish(mut j: Journal, fd: std.os.Fd, mut writes: WriteBatch) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let n = j.tx.len()
+    if n > MAX_TRANSACTION { fail invalid() }
+    let data = j.tx.view_of()
+    let end = 48 + std.bytes.load_u32_be(data, 48).to_u64()
+    if !fits_repair(data[48..end], n - end) { fail invalid() }
+    j.tx.put_u32_be(32, n.to_u32())
+    j.tx.put_u32_be(36, (4294967295u64 - n).to_u32())
+    let digest = std.crypto.sha256(j.tx.view_of())
+    j.tx.push_bytes(digest)
+    writes.stage(fd, j.tx.view_of()[32..])?
+    j.digest = digest
+    j.last = std.bytes.load_u64_be(j.tx.view_of(), 52)
+    n
+}
+
+// Each stored row already includes its header and checksum. Add back
+// the LF stripped by the writer to enforce the verifier's exact budget.
+priv fn fits_repair(update: [u8], stored: u64) -> bool {
+    (update[16] != HEAD_REPAIR && update[16] != HEAD_RECOVERED && update[16] != BOOT_SNAPSHOT)
+        || stored + std.bytes.load_u32_be(update, 12).to_u64() <= MAX_FRAME_OUTPUT
+}
+
+// Checksums cover the bytes but cannot tell us whether an event belongs
+// to the transaction that contains it. Check both sequence domains and
+// the fields represented in both the verifier update and the event.
+priv fn check_event(mut doc: std.json.Doc, line: [u8], update: [u8], seq: u64, row: u64, gap_after: u64) fails { std.os.Errno } {
+    try { doc.parse_bytes_into_with(line, EVENT_JSON)? } catch { std.json.Bad { .. } => fail invalid() }
+    let .Some(e) = event(doc.root(), true) else { fail invalid() }
+    let .Some(payload) = doc.root().get("payload") else { fail invalid() }
+    let .Some(number) = payload.get("seq") else { fail invalid() }
+    if number.as_u64() != .Some(seq) { fail invalid() }
+    let kind = update[16]
+    let repair = kind == HEAD_REPAIR || kind == HEAD_RECOVERED
+    let end = if kind == HEAD_COMMIT || repair || kind == BOOT_SNAPSHOT { update.len() - 85 } else { update.len() }
+    let did_end = if kind == HEAD_RECOVERED { end - 8 } else { end }
+    if !std.bytes.eq(e.did, update[17..did_end]) { fail invalid() }
+    if kind == BOOT_SNAPSHOT {
+        let .Some(tag) = payload.get("bloodstreamBootstrap") else { fail invalid() }
+        let .Some(index) = tag.get("index") else { fail invalid() }
+        let .Some(records) = tag.get("records") else { fail invalid() }
+        let .Some(watermark) = tag.get("watermark") else { fail invalid() }
+        let .Some(gap) = tag.get("gapAfter") else { fail invalid() }
+        if gap.as_u64() != .Some(gap_after) || index.as_u64() != .Some(row + 1)
+            || records.as_u64() != .Some(std.bytes.load_u32_be(update, 12).to_u64())
+            || watermark.as_u64() != .Some(std.bytes.load_u64_be(update, 4)) { fail invalid() }
+    } else if payload.get("bloodstreamBootstrap").is_some() { fail invalid() }
+    if (kind != HEAD_RECOVERED || row != 0) && payload.get("bloodstreamRecovery").is_some() { fail invalid() }
+    if repair {
+        let .Some(tag) = payload.get("bloodstreamBackfill") else { fail invalid() }
+        let .Some(index) = tag.get("index") else { fail invalid() }
+        let .Some(records) = tag.get("records") else { fail invalid() }
+        if index.as_u64() != .Some(row) || records.as_u64() != .Some(std.bytes.load_u32_be(update, 12).to_u64() - 1) {
+            fail invalid()
+        }
+    } else if payload.get("bloodstreamBackfill").is_some() { fail invalid() }
+    if kind == HEAD_COMMIT || kind == BOOT_SNAPSHOT || (repair && row != 0) {
+        if e.kind != "commit" || !std.bytes.eq(field(payload, "rev"), update[end..end + 13]) { fail invalid() }
+        if kind != HEAD_COMMIT && field(payload, "operation") != "create" { fail invalid() }
+        return
+    }
+    let label = if kind == HEAD_IDENTITY { "identity" } else if kind == HEAD_CONFIRM || repair { "sync" } else { "account" }
+    if e.kind != label { fail invalid() }
+    let .Some(control) = payload.get(label) else { fail invalid() }
+    let .Some(relay) = control.get("seq") else { fail invalid() }
+    let source = if kind == HEAD_RECOVERED { did_end } else { 4u64 }
+    if relay.as_u64() != .Some(std.bytes.load_u64_be(update, source)) || field(control, "did") != e.did { fail invalid() }
+    if repair && !std.bytes.eq(field(control, "rev"), update[end..end + 13]) { fail invalid() }
+    if kind == HEAD_RECOVERED {
+        let .Some(tag) = payload.get("bloodstreamRecovery") else { fail invalid() }
+        if tag.as_bool() != .Some(true) { fail invalid() }
+    }
+    if label == "account" {
+        let .Some(active) = control.get("active") else { fail invalid() }
+        if active.as_bool() != .Some(kind == HEAD_ACTIVE) { fail invalid() }
+    }
+}
+
+// Rebuild the replay index from the same bytes whose digest we checked.
+// An interrupted frame has no complete trailer and contributes no offsets.
+priv fn restore_rows(data: [u8], start: u64, update: [u8], at: u64, first: u64, gap_after: u64,
+    mut offsets: ReplayIndex, mut doc: std.json.Doc) fails { std.os.Errno } {
+    let i = start
+    let count = std.bytes.load_u32_be(update, 12).to_u64()
+    for row in 0..count {
+        if data.len() - i < 48 { fail invalid() }
+        let n = std.bytes.load_u32_be(data, i).to_u64()
+        if n == 0 || n > LINE_LIMIT || n > data.len() - i - 48
+            || std.bytes.load_u32_be(data, i + 4).to_u64() + n != 4294967295
+            || std.bytes.load_u64_be(data, i + 8) != first + row { fail invalid() }
+        let end = i + 16 + n
+        if !std.bytes.eq(std.crypto.sha256(data[i + 16..end]), data[end..end + 32]) { fail invalid() }
+        check_event(mut doc, data[i + 16..end], update, first + row, row, gap_after)?
+        offsets.push(at + i, doc.root())
+        i = end + 32
+    }
+    if i != data.len() { fail invalid() }
+}
+
+priv fn restore_write(bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.os.Libc.write(1, bytes[at..])?
+        if n <= 0 { fail invalid() }
+        at += n.to_u64()
+    }
+}
+
+// Startup and redial barriers only. The parent never waits for a round
+// trip on the hot path. The ordinary archive reports its local count once;
+// a journal acknowledges the last synced upstream position.
+fn report_position(seq: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let position = std.bytes.Bytes.with_capacity(8)
+    position.push_u64_be(seq)
+    restore_write(position.view_of())?
+}
+
+priv fn Journal.recover_one(mut j: Journal, fd: std.os.Fd, at: u64, remaining: u64, first: u64,
+    mut offsets: ReplayIndex, mut updates: std.bytes.Bytes, mut doc: std.json.Doc) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if j.checkpoint.pending() {
+        return j.restore_checkpoint(fd, at, mut offsets, mut updates)?
+    }
+    if remaining < 8 { return 0 }
+    let prefix = [0u8; 8]
+    read_at(fd, mut prefix, at)?
+    let n = std.bytes.load_u32_be(prefix, 0).to_u64()
+    if n < 48 + 18 || n > MAX_TRANSACTION || n + std.bytes.load_u32_be(prefix, 4).to_u64() != 4294967295 {
+        fail invalid()
+    }
+    if n > remaining { return 0 }
+    j.tx.clear()
+    j.tx.push_bytes(j.digest)
+    j.tx.push_bytes(prefix)
+    j.tx.resize(n + 32, 0)
+    read_at(fd, mut j.tx.slice_mut(40, n + 32), at + 8)?
+    let all = j.tx.view_of()
+    let digest = std.crypto.sha256(all[..n])
+    if !std.bytes.eq(digest, all[n..]) { fail invalid() }
+    let data = all[32..n]
+    let end = 16 + std.bytes.load_u32_be(data, 16).to_u64()
+    if std.bytes.load_u64_be(data, 8) != first || end > data.len() { fail invalid() }
+    let update = data[16..end]
+    if !valid_update(update, j.last) || !fits_repair(update, data.len() - end) { fail invalid() }
+    if update[16] == BOOT_BEGIN { j.gap_after = std.bytes.load_u64_be(update, 17) }
+    restore_rows(data, end, update, at, first, j.gap_after, mut offsets, mut doc)?
+    j.digest = digest
+    j.last = std.bytes.load_u64_be(update, 4)
+    j.checkpoint.check_tip(j.last, first - 1 + std.bytes.load_u32_be(update, 12).to_u64())?
+    updates.push_bytes(update)
+    n
+}
+
+// Creation is explicit. A typo, missing mount or truncated file must never
+// silently reset a resuming writer to the live tip.
+priv fn Archive.open_source(mut a: Archive, dir: std.os.DirFd, name: str, readonly: bool) -> std.os.Fd
+    needs { std.os.Libc, Poll } fails { std.os.Errno } {
+    let access = if readonly { std.os.O_RDONLY } else { std.os.O_RDWR }
+    let flags = access | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let leaf = std.bytes.of_str(name)
+    let fresh = a.journal.create
+    let fd = if fresh {
+        if readonly { fail invalid() }
+        dir.open_at_bytes(leaf.view_of(), flags | std.os.O_CREAT | std.os.O_EXCL, 0o600u32)?
+    } else {
+        if !private_file(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?) { fail invalid() }
+        dir.open_at_bytes(leaf.view_of(), flags, 0u32)?
+    }
+    errdefer std.os.close_quiet(move fd)
+    if !private_file(fd.fstat()?) { fail invalid() }
+    // LOCK_NB plus LOCK_SH for offline scans or LOCK_EX for the writer.
+    let _ = Poll.lock(fd.borrow().raw_fd(), if readonly { 5 } else { 6 })?
+    if fresh {
+        let header = std.bytes.Bytes.with_capacity(40)
+        header.push_bytes(b"BLDSTRM3")
+        header.push_bytes(std.crypto.sha256(a.journal.source))
+        std.os.write_all(fd, header.view_of())?
+    }
+    a.read_header(fd)?
+    move fd
+}
+
+priv fn Archive.read_header(mut a: Archive, fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    a.end = fd.lseek(0, 2)?
+    a.require_space(fd, 0)?
+    let head = [0u8; 40]
+    read_at(fd, mut head, 0)?
+    if !std.bytes.eq(head[8..], std.crypto.sha256(a.journal.source)) { fail invalid() }
+    if std.bytes.eq(head[..8], b"BLDSTRM4") { a.journal.checkpoint.marker = true }
+    else if !std.bytes.eq(head[..8], b"BLDSTRM3") { fail invalid() }
+    a.journal.digest = std.crypto.sha256(head)
+}
+
+// Build an exclusive new journal without starting fanout. A failed run
+// leaves a private file without a seal, which the verifier refuses to open.
+// A successful run uses the ordinary locked restore before serving anyone.
+pub struct BootstrapWriter {
+    priv archive: Archive = Archive {}
+    priv doc: std.json.Doc = std.json.Doc.new()
+}
+
+pub fn BootstrapWriter.new() -> BootstrapWriter { BootstrapWriter {} }
+
+pub fn BootstrapWriter.open(mut w: BootstrapWriter, path: str, source: str, max_bytes: u64) -> std.os.Fd
+    needs { std.os.Libc, Poll } fails { std.os.Errno } {
+    if path.ends_with("/") || source.is_empty() { fail invalid() }
+    let dir = private_dir(std.path.parent(path) ?? fail invalid())?
+    defer dir.close_quiet()
+    let name = std.path.file_name(path) ?? fail invalid()
+    w.archive.journal = Journal { source: source.clone(), create: true }
+    w.archive.max_bytes = max_bytes
+    let fd = w.archive.open_source(dir, name, false)?
+    errdefer std.os.close_quiet(move fd)
+    dir.sync()?
+    move fd
+}
+
+pub fn BootstrapWriter.append(mut w: BootstrapWriter, fd: std.os.Fd, update: [u8], rows: [u8])
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let first = w.archive.offsets.tip() + 1
+    w.archive.journal.begin(update, first)?
+    let count = std.bytes.load_u32_be(update, 12).to_u64()
+    let at: u64 = 0
+    for i in 0..count {
+        let nl = std.bytes.find_byte(rows, at, rows.len(), 10)
+        if nl == rows.len() || nl == at || nl - at > LINE_LIMIT { fail invalid() }
+        let line = rows[at..nl]
+        check_event(mut w.doc, line, update, first + i, i, w.archive.journal.gap_after)?
+        if !w.archive.append(fd, line, w.doc)? { fail invalid() }
+        at = nl + 1
+    }
+    if at != rows.len() { fail invalid() }
+    w.archive.require_space(fd, w.archive.journal.tx.len())?
+    w.archive.end += w.archive.journal.finish(fd, mut w.archive.writes)?
+    if update[16] == BOOT_SEAL { w.archive.writes.sync(fd)? }
+}
+
+// Read-only integrity checks use the same source, chain and row checks as
+// recovery. Keep offsets for just the current transaction. A torn tail is
+// an error here: only a resuming writer may truncate the file.
+pub struct JournalReader {
+    priv archive: Archive = Archive {}
+    priv at: u64 = 40
+    priv doc: std.json.Doc = std.json.Doc.new()
+}
+
+pub fn JournalReader.new() -> JournalReader { JournalReader {} }
+
+// Re-scan the same locked descriptor, including a staged output before
+// publication. No path lookup or unlocked interval between passes.
+pub fn JournalReader.reset(mut reader: JournalReader, fd: std.os.Fd, source: str)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    reader.at = 40
+    reader.archive = Archive { journal: Journal { source: source.clone() } }
+    reader.archive.read_header(fd)?
+}
+
+pub fn JournalReader.open(mut reader: JournalReader, path: str, source: str) -> std.os.Fd
+    needs { std.os.Libc, Poll } fails { std.os.Errno } {
+    if path.ends_with("/") { fail invalid() }
+    let dir = private_dir(std.path.parent(path) ?? fail invalid())?
+    defer dir.close_quiet()
+    let name = std.path.file_name(path) ?? fail invalid()
+    reader.archive.journal.source = source.clone()
+    reader.archive.open_source(dir, name, true)?
+}
+
+pub fn JournalReader.next(mut reader: JournalReader, fd: std.os.Fd, first: u64, mut update: std.bytes.Bytes)
+    -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if reader.at == reader.archive.end {
+        if reader.archive.journal.last == 0 || !reader.archive.journal.checkpoint.complete() { fail invalid() }
+        return false
+    }
+    update.clear()
+    reader.archive.offsets.clear()
+    let n = reader.archive.journal.recover_one(fd, reader.at, reader.archive.end - reader.at,
+        first, mut reader.archive.offsets, mut update, mut reader.doc)?
+    if n == 0 { fail invalid() }
+    reader.at += n
+    true
+}
+
+fn Archive.open_journal(mut a: Archive, parent: str, name: str) -> std.os.Fd
+    needs { std.os.Libc, Poll, std.sys.Stdio } fails { std.os.Errno } {
+    let dir = private_dir(parent)?
+    defer dir.close_quiet()
+    let fd = a.open_source(dir, name, false)?
+    errdefer std.os.close_quiet(move fd)
+    let at: u64 = 40
+    let updates = std.bytes.Bytes.with_capacity(65536 + MAX_UPDATE)
+    let doc = std.json.Doc.new()
+    while at < a.end {
+        let first = a.offsets.tip() + 1
+        let n = a.journal.recover_one(fd, at, a.end - at, first, mut a.offsets, mut updates, mut doc)?
+        if n == 0 {
+            if a.journal.last == 0 { fail invalid() }
+            break
+        }
+        at += n
+        if updates.len() >= 65536 {
+            restore_write(updates.view_of())?
+            updates.clear()
+        }
+    }
+    if !a.journal.checkpoint.complete() || (!a.journal.create && a.journal.last == 0) { fail invalid() }
+    updates.push_u32_be(0)
+    restore_write(updates.view_of())?
+    let ack = [0u8; 1]
+    if std.os.Libc.read(0, mut ack)? != 1 || ack[0] != 1 { fail invalid() }
+    // Wait for the verifier's acceptance of every complete update before
+    // modifying the file. The parent still waits for the synced position
+    // before dialing upstream, including after an interrupted write.
+    if at < a.end {
+        std.sys.Stdio.eprintln("archive: recovering incomplete relay transaction at $at")
+        std.os.ftruncate(mut fd, at)?
+        a.end = fd.lseek(0, 2)?
+    }
+    std.os.sync(fd)?
+    dir.sync()?
+    move fd
+}

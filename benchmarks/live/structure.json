@@ -1,0 +1,98 @@
+{
+  "audit": {
+    "input_sha256": "7104b771b47d4d392919b7e4de3efc5b917dd94d34f2ea20b6d8754080046c80",
+    "continuous_audit": {
+      "status": 1,
+      "firstFailure": 15569
+    },
+    "frames": 279627,
+    "repositories": 61105,
+    "partition_count": 32,
+    "pass_frames": 279556,
+    "pass_events": 290612,
+    "pass_repositories": 61095,
+    "isolated_repositories": 10,
+    "isolated_frames": 71,
+    "isolated_events": 2740,
+    "in_sample": 0,
+    "individual_pass": 58,
+    "individual_fail": 13,
+    "failure_codes": {
+      "69": 2,
+      "73": 9,
+      "89": 2
+    },
+    "height_failures_checked": 2,
+    "height_mismatches_confirmed": 2,
+    "issues": []
+  },
+  "diagnostics": {
+    "identical_update_cids": 9,
+    "missing_prior_sync": 2,
+    "tree_height": 2,
+    "repositories": 10,
+    "results": [
+      {
+        "frames": 1,
+        "failed_individually": 1,
+        "first_fault": 69,
+        "first_reproduced": true
+      },
+      {
+        "frames": 28,
+        "failed_individually": 1,
+        "first_fault": 89,
+        "first_reproduced": true
+      },
+      {
+        "frames": 2,
+        "failed_individually": 1,
+        "first_fault": 73,
+        "first_reproduced": true
+      },
+      {
+        "frames": 2,
+        "failed_individually": 2,
+        "first_fault": 73,
+        "first_reproduced": true
+      },
+      {
+        "frames": 12,
+        "failed_individually": 1,
+        "first_fault": 73,
+        "first_reproduced": true
+      },
+      {
+        "frames": 13,
+        "failed_individually": 1,
+        "first_fault": 73,
+        "first_reproduced": true
+      },
+      {
+        "frames": 5,
+        "failed_individually": 3,
+        "first_fault": 73,
+        "first_reproduced": true
+      },
+      {
+        "frames": 3,
+        "failed_individually": 1,
+        "first_fault": 89,
+        "first_reproduced": true
+      },
+      {
+        "frames": 1,
+        "failed_individually": 1,
+        "first_fault": 69,
+        "first_reproduced": true
+      },
+      {
+        "frames": 4,
+        "failed_individually": 1,
+        "first_fault": 73,
+        "first_reproduced": true
+      }
+    ],
+    "sync_frames": 2
+  }
+}

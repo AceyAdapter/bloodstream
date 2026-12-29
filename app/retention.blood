@@ -1,0 +1,156 @@
+namespace sieve
+
+const COMPACT_USAGE: str = "bloodstream compact-archive INPUT OUTPUT --keep-frames N [--local PORT]"
+
+priv fn write_heads(mut writer: fanout.CompactWriter, out: std.os.Fd, gate: Verifier, relay: u64)
+    needs { std.os.Libc } fails { std.os.Errno, cbor.Error } {
+    let record = std.bytes.Bytes.with_capacity(fanout.MAX_UPDATE)
+    if gate.bootstrap.start != 0 {
+        record.push_u32_be(57)
+        record.push_u64_be(relay)
+        record.push_u32_be(0)
+        record.push_byte(fanout.CHECKPOINT_BOOTSTRAP)
+        record.push_u64_be(gate.bootstrap.start)
+        record.push_u64_be(gate.bootstrap.gap_after)
+        record.push_u64_be(gate.bootstrap.cutover)
+        record.push_u64_be(gate.bootstrap.listed)
+        record.push_u64_be(gate.bootstrap.overlaps)
+        writer.record(out, record.view_of())?
+    }
+    for did in gate.heads.keys_view() {
+        let .Some(value) = gate.heads.get_view(did) else { fail bad(91) }
+        record.clear()
+        record.push_u32_be(0)
+        record.push_u64_be(relay)
+        record.push_u32_be(if value.inactive { 1 } else { 0 })
+        record.push_byte(if value.rev.is_empty() { fanout.CHECKPOINT_CONTROL } else { fanout.CHECKPOINT_HEAD })
+        record.push_str(did)
+        if !value.rev.is_empty() {
+            record.push_str(value.rev)
+            record.push_bytes(value.root.view_of())
+            record.push_bytes(value.commit.view_of())
+        }
+        let n = record.len()
+        record.put_u32_be(0, n.to_u32())
+        writer.record(out, record.view_of())?
+    }
+    // Keep the unverified pin separate, even if the same DID has a head.
+    for did in gate.isolation.targets.keys_view() {
+        let .Some(target) = gate.isolation.targets.get_view(did) else { fail bad(91) }
+        record.clear()
+        record.push_u32_be(0)
+        record.push_u64_be(relay)
+        record.push_u32_be(if target.conflict { 1 } else { 0 })
+        record.push_byte(fanout.CHECKPOINT_QUARANTINE)
+        record.push_str(did)
+        record.push_u64_be(target.seq)
+        record.push_str(target.rev)
+        record.push_bytes(target.commit.view_of())
+        let n = record.len()
+        record.put_u32_be(0, n.to_u32())
+        writer.record(out, record.view_of())?
+    }
+}
+
+// Retain whole frames: a zero-row commit changes the verified head and a
+// multi-row repair is indivisible. Only expire kinds whose complete durable
+// state is represented by write_heads.
+priv fn rewrite_archive(mut reader: fanout.JournalReader, fd: std.os.Fd, out: std.os.Fd,
+    source: str, stats: JournalStats, keep: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno, cbor.Error } {
+    reader.reset(fd, source)?
+    let update = std.bytes.Bytes.with_capacity(fanout.MAX_UPDATE)
+    let gate = Verifier {}
+    let resume = Resume {}
+    let skipped: u64 = 0
+    while skipped < stats.frames - keep {
+        if !reader.next(fd, resume.restored + 1, mut update)? { fail bad(91) }
+        let kind = update.byte(16)
+        if !checkpoint_record(kind) && !bootstrap_meta(kind) {
+            if kind > fanout.HEAD_RECOVERED && kind != fanout.BOOT_OVERLAP { fail bad(91) }
+            skipped += 1
+        }
+        restore_update(update.view_of(), mut gate, mut resume)?
+    }
+    // Never split the initial inventory and its verification interval.
+    // A cut exactly at the last replayed frame must include the seal.
+    if gate.bootstrap.open() {
+        if !reader.next(fd, resume.restored + 1, mut update)? || update.byte(16) != fanout.BOOT_SEAL { fail bad(91) }
+        restore_update(update.view_of(), mut gate, mut resume)?
+    }
+    let expired = resume.restored
+    let writer = fanout.CompactWriter.new()
+    let entries = gate.heads.len() + gate.isolation.targets.len() + if gate.bootstrap.start == 0 { 0 } else { 1 }
+    writer.begin(out, source, resume.last, entries, expired, stats.relay, stats.tip, keep)?
+    write_heads(mut writer, out, gate, resume.last)?
+    while reader.next(fd, resume.restored + 1, mut update)? {
+        if checkpoint_record(update.byte(16)) { fail bad(91) }
+        restore_update(update.view_of(), mut gate, mut resume)?
+        writer.copy_frame(out, reader)?
+    }
+    if resume.restored != stats.tip || resume.last != stats.relay { fail bad(91) }
+    writer.sync(out)?
+    expired
+}
+
+// The input is locked read-only for all passes. Publish with linkat so an
+// existing file (including a symlink or the input itself) can never be
+// replaced. A crash between link and unlink leaves two names; recovery's
+// single-link check then refuses both until the operator removes the alias.
+priv fn compact_file(path: str, dest: str, keep: u64, source: str) -> JournalStats
+    needs { std.os.Libc, fanout.Poll, std.sys.Clock } fails { std.os.Errno, cbor.Error } {
+    let reader = fanout.JournalReader.new()
+    let fd = reader.open(path, source)?
+    defer std.os.close_quiet(move fd)
+    let before = scan_archive(mut reader, fd)?
+    if keep >= before.frames || dest.ends_with("/") { fail bad(91) }
+    let dir = fanout.private_dir(std.path.parent(dest) ?? fail bad(91))?
+    defer dir.close_quiet()
+    let name = std.path.file_name(dest) ?? fail bad(91)
+    let tmp = ".bloodstream-compact-${std.sys.Clock.now()}"
+    let out = dir.open_at_bytes(std.bytes.of_str(tmp).view_of(),
+        std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 0o600u32)?
+    defer std.os.close_quiet(move out)
+    let staged = true
+    errdefer { if staged { let _ = try dir.unlink_at(tmp, 0) } }
+    let _ = fanout.Poll.lock(out.borrow().raw_fd(), 6)?
+    if !fanout.private_file(out.fstat()?) { fail bad(91) }
+    let expired = rewrite_archive(mut reader, fd, out, source, before, keep)?
+    reader.reset(out, source)?
+    let after = scan_archive(mut reader, out)?
+    if after.frames != keep || after.dids != before.dids || after.relay != before.relay || after.quarantined != before.quarantined
+        || after.tip != before.tip || after.expired != expired || after.checkpoint == 0
+        || after.bootstrap != before.bootstrap { fail bad(91) }
+    dir.link_at_bytes(std.bytes.of_str(tmp).view_of(), dir, std.bytes.of_str(name).view_of(), 0)?
+    dir.unlink_at(tmp, 0)?
+    staged = false
+    dir.sync()?
+    after
+}
+
+fn compact_archive(args: [str]) -> u8 needs { std.os.Libc, fanout.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if (args.len() != 5 && args.len() != 7) || args[3] != "--keep-frames" || args[1].is_empty() || args[2].is_empty()
+        || args[1].starts_with("--") || args[2].starts_with("--") {
+        std.sys.Stdio.eprintln("usage: $COMPACT_USAGE")
+        return 2
+    }
+    let keep = std.num.parse_u64(args[4]) ?? return 2
+    let port: u64 = 0
+    if args.len() == 7 {
+        if args[5] != "--local" { return 2 }
+        port = std.num.parse_u64(args[6]) ?? return 2
+        if port == 0 || port > 65535 { return 2 }
+    }
+    let s = try { compact_file(args[1], args[2], keep, relay_url(port))? } catch {
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("bloodstream: cannot compact archive; check input, lock, private directories and unused output name (errno $code)")
+            return 1
+        },
+        cbor.Error { .. } => {
+            std.sys.Stdio.eprintln("bloodstream: invalid verifier history, unsupported checkpoint state or no frames to expire")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("{\"frames\":${s.frames},\"first_seq\":${s.expired + 1},\"last_seq\":${s.tip},\"tracked_dids\":${s.dids},\"last_relay_seq\":${s.relay}}\n")?
+    0
+}

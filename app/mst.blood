@@ -1,0 +1,395 @@
+namespace sieve
+
+// Sync 1.1: walk the disclosed part of the signed tree in key order, undo
+// the entire operation list and hash the resulting tree. Unchanged subtrees
+// can be carried by CID only. An edit that needs their contents must fail.
+priv const MAX_MST_LEVEL: u64 = 32
+priv const MAX_NODE_ENTRIES: u64 = 1024
+priv const MAX_EXPANDED_KEYS: u64 = 4194304
+
+@derive(Copy, Eq, Hash)
+priv struct MstHash { raw: [u8; 32] }
+
+priv fn mst_hash(cid: [u8]) -> MstHash fails { cbor.Error } {
+    if cid.len() != 36 || !std.bytes.starts_with(cid, b"\x01\x71\x12\x20") { fail bad(61) }
+    let raw: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut raw, cid[4..])
+    MstHash { raw }
+}
+
+priv fn mst_height(key: [u8]) -> u64 fails { cbor.Error } {
+    let hash = std.crypto.sha256(key)
+    let zeros: u64 = 0
+    for byte in hash {
+        zeros += byte.leading_zeros().to_u64()
+        if byte != 0 { break }
+    }
+    if zeros / 2 > MAX_MST_LEVEL { fail bad(62) }
+    zeros / 2
+}
+
+priv fn common_prefix(a: [u8], b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() && a[i] == b[i] { i += 1 }
+    i
+}
+
+// A zero-length path denotes an opaque subtree at exactly this height.
+@derive(Copy)
+priv struct MstItem {
+    path: Span = Span { start: 0, size: 0 }
+    height: u64
+    hash: MstHash
+}
+
+priv struct MstEntry {
+    item: MstItem
+    right: Option<MstHash>
+}
+
+priv struct Change {
+    path: Span
+    before: Option<MstHash>
+    after: Option<MstHash>
+}
+
+// Reuse storage across commits. Spans reference either the current CAR or
+// the expanded key buffer; no borrowed data survives a call to prove().
+struct Diff {
+    priv blocks: Map<MstHash, Span> = Map.new()
+    priv visited: Set<MstHash> = Set.new()
+    priv keys: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv key_limit: u64 = MAX_EXPANDED_KEYS
+    priv allow_partial: bool = true
+    priv nodes: Vec<MstEntry> = []
+    priv current: Vec<MstItem> = []
+    priv previous: Vec<MstItem> = []
+    priv changes: Vec<Change> = []
+    priv encoders: Vec<cbor.Encoder> = []
+}
+
+fn Diff.index_car(mut s: Diff, car: [u8]) -> [u8] from { car } fails { cbor.Error } {
+    index_blocks(mut s, car, 2000000)?
+}
+
+// Only a standalone snapshot uses a larger index. The relay always enters
+// through index_car, even for an initial commit or a sync confirmation.
+priv fn index_blocks(mut s: Diff, car: [u8], limit: u64) -> [u8] from { car } fails { cbor.Error } {
+    if car.len() > limit { fail bad(0) }
+    s.blocks.clear()
+    s.visited.clear()
+    s.keys.clear()
+    s.nodes.clear()
+    s.current.clear()
+    s.previous.clear()
+    s.changes.clear()
+    // Hash and index all blocks in one pass. Read both the signed commit
+    // and every operation's record by CID, regardless of block order.
+    let at: u64 = 0
+    let first = car_root(section(car, mut at)?)?
+    while at < car.len() {
+        let block = section(car, mut at)?
+        check_block(block, at)?
+        if block[1] == 0x55 { continue } // Unreferenced raw blocks are never MST nodes or records.
+        let size = block.len() - 36
+        s.blocks.insert(mst_hash(block[..36])?, Span { start: (at - size).to_u32(), size: size.to_u32() })
+    }
+    first
+}
+
+fn Diff.block(s: Diff, car: [u8], cid: [u8]) -> [u8] from { car } fails { cbor.Error } {
+    let .Some(span) = s.blocks.lookup(mst_hash(cid)?) else { fail bad(63) }
+    span.bytes(car)
+}
+
+@inline
+priv fn record_span(s: Diff, value: MstHash) -> Span fails { cbor.Error } {
+    let .Some(span) = s.blocks.lookup(value) else { fail bad(74) }
+    if span.size > 1000000 { fail bad(74) }
+    span
+}
+
+priv fn record_start(path: [u8]) -> u64 fails { cbor.Error } {
+    let slash = std.bytes.find_byte(path, 0, path.len(), '/')
+    if slash >= path.len() || !valid_collection(path[..slash]) { fail bad(64) }
+    slash + 1
+}
+
+priv fn Diff.save_path(mut s: Diff, path: [u8]) -> Span fails { cbor.Error } {
+    if path.len() > s.key_limit - s.keys.len() { fail bad(64) }
+    let at = s.keys.len()
+    s.keys.push_bytes(path)
+    Span { start: at.to_u32(), size: path.len().to_u32() }
+}
+
+@inline
+priv fn Cursor.node_link(mut d: Cursor, data: [u8]) -> MstHash fails { cbor.Error } {
+    if !d.cid(data) { fail bad(26) }
+    let raw: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut raw, data[d.at - 32..d.at])
+    MstHash { raw }
+}
+
+@inline
+priv fn Cursor.subtree(mut d: Cursor, data: [u8]) -> Option<MstHash> fails { cbor.Error } {
+    if d.take(data, b"\xf6") { return .None }
+    .Some(d.node_link(data)?)
+}
+
+priv fn Diff.child(mut s: Diff, car: [u8], hash: Option<MstHash>, height: u64) fails { cbor.Error } {
+    if hash is .Some(cid) {
+        if height == 0 { fail bad(65) }
+        walk_mst(mut s, car, cid, .Some(height - 1))?
+    }
+}
+
+priv fn walk_mst(mut s: Diff, car: [u8], hash: MstHash, expected: Option<u64>) fails { cbor.Error } {
+    if !s.visited.insert(hash) { fail bad(66) }
+    let .Some(span) = s.blocks.lookup(hash) else {
+        if !s.allow_partial { fail bad(67) }
+        let .Some(height) = expected else { fail bad(67) }
+        s.current.push(MstItem { height, hash })
+        return
+    }
+    let node = span.bytes(car)
+    // The node schema is closed: {e:[{k:bytes,p:uint,t:CID?,v:CID}],l:CID?}.
+    // Match the exact, canonical map sizes and field names, including order.
+    let d = Cursor {}
+    if !d.take(node, b"\xa2\x61e") { fail bad(30) }
+    let n = d.small(node, 0x80)?
+    if n > MAX_NODE_ENTRIES { fail bad(68) }
+    let start = s.nodes.len()
+    let height = expected ?? 0
+    let key = [0u8; 830] // MAX_PATH
+    let size: u64 = 0
+    let rkey: u64 = 0
+    for i in 0..n {
+        if !d.take(node, b"\xa4\x61k") { fail bad(32) }
+        let length = d.small(node, 0x40)?
+        if length == 0 || length > node.len() - d.at { fail bad(34) }
+        let suffix = node[d.at..d.at + length]
+        d.at += length
+        if !d.take(node, b"\x61p") { fail bad(33) }
+        let prefix = d.small(node, 0)?
+        // A canonical suffix begins at the first differing byte. A key
+        // that extends its predecessor has the entire predecessor as prefix.
+        if prefix > size || prefix + length > key.len()
+            || (prefix < size && key[prefix] >= suffix[0]) { fail bad(34) }
+        size = prefix + length
+        let _ = std.slice.copy_bytes(mut key[prefix..size], suffix)
+        // When compression retains the slash it also retains the entire
+        // already validated collection. The new record key still needs a check.
+        if rkey == 0 || prefix < rkey { rkey = record_start(key[..size])? }
+        if !valid_key(key[rkey..size]) { fail bad(64) }
+        let path = s.save_path(key[..size])?
+        let level = mst_height(key[..size])?
+        if expected.is_none() && i == 0 { height = level }
+        if level != height { fail bad(69) }
+        if !d.take(node, b"\x61t") { fail bad(36) }
+        let right = d.subtree(node)?
+        if !d.take(node, b"\x61v") { fail bad(37) }
+        let value = d.node_link(node)?
+        s.nodes.push(MstEntry { item: MstItem { path, height, hash: value }, right })
+    }
+    if !d.take(node, b"\x61l") { fail bad(39) }
+    let left = d.subtree(node)?
+    if d.at != node.len() { fail bad(d.at) }
+    // Only the empty tree may have an empty leaf. Only intermediate
+    // levels may contain a single pointer without any keys of their own.
+    if n == 0 && expected.is_some() != left.is_some() { fail bad(70) }
+    s.child(car, left, height)?
+    for i in start..start + n {
+        s.current.push(s.nodes[i].item)
+        let right = s.nodes[i].right
+        s.child(car, right, height)?
+    }
+    s.nodes.truncate(start)
+}
+
+// Both envelope decoders pass through this gate. Render in wire order into
+// private scratch space until every operation, proof and signature is valid.
+fn Diff.change(mut s: Diff, car: [u8], did: [u8], rev: [u8], time: RelayTime, raw: [u8], action: [u8],
+    before: Option<MstHash>, cid: [u8], legacy: bool, mut local: u64, mut out: std.bytes.Bytes) fails { cbor.Error } {
+    if raw.is_empty() || raw.len() > MAX_PATH { fail bad(64) }
+    let path = s.save_path(raw)?
+    if local >= 9007199254740991 { fail bad(83) }
+    local += 1
+    let line = out.len()
+    let after: Option<MstHash> = .None
+    if cid.is_empty() {
+        if before.is_none() || !std.bytes.eq(action, b"delete") { fail bad(72) }
+        append_commit(mut out, legacy, local, did, time, rev, raw, action, b"", b"", true)?
+    } else {
+        if !std.bytes.eq(action, if before.is_none() { b"create" } else { b"update" }) { fail bad(72) }
+        let value = mst_hash(cid)?
+        if before == .Some(value) { fail bad(73) }
+        let span = record_span(s, value)?
+        after = .Some(value)
+        append_commit(mut out, legacy, local, did, time, rev, raw, action, cid, span.bytes(car), true)?
+    }
+    // Base64 and JSON escaping can expand a legal CBOR record past the
+    // per-message limit. Reject before sending any row from this frame.
+    if out.len() - line > fanout.LINE_LIMIT + 1 { fail bad(74) }
+    s.changes.push(Change { path, before, after })
+}
+
+fn Diff.read_changes(mut s: Diff, doc: cbor.Doc, body: [u8], car: [u8], did: [u8], rev: [u8],
+    legacy: bool, mut local: u64, mut out: std.bytes.Bytes) fails { cbor.Error } {
+    let .Some(ops) = doc.get_text(doc.root(), body, "ops") else { fail bad(58) }
+    if !(doc.kind(ops) is .Array) || doc.len(ops) > 200 { fail bad(58) }
+    let time = relay_time(text_field(doc, doc.root(), body, "time")?, legacy, true)?
+    if doc.len(ops) == 0 { return }
+    let start = out.len()
+    let iter = doc.array_iter(ops)
+    while iter.next(doc) is .Some(op) {
+        let raw = text_field(doc, op, body, "path")?
+        let action = text_field(doc, op, body, "action")?
+        let before: Option<MstHash> = .None
+        if doc.get_text(op, body, "prev").is_some() {
+            before = .Some(mst_hash(link(doc, op, body, "prev")?)?)
+        }
+        // path, action and cid are required. Only changes to an existing
+        // record have a fourth known field, prev.
+        if doc.len(op) > (if before.is_some() { 4 } else { 3 }) { check_value(doc, op, body)? }
+        let .Some(field) = doc.get_text(op, body, "cid") else { fail bad(72) }
+        let cid = if doc.is_null(field) { b"" } else { link(doc, op, body, "cid")? }
+        s.change(car, did, rev, time, raw, action, before, cid, legacy, mut local, mut out)?
+        if out.len() - start > fanout.MAX_FRAME_OUTPUT { fail bad(74) }
+    }
+    // Operation order on the wire is independent of MST order. Sort a
+    // private copy so conversion and downstream sequence numbers stay intact.
+    let keys = s.keys.view_of()
+    if s.changes.len() > 1 {
+        s.changes.sort_by { a, b => std.bytes.cmp(a.path.bytes(keys), b.path.bytes(keys)) }
+        for i in 1..s.changes.len() {
+            if std.bytes.eq(s.changes[i - 1].path.bytes(keys), s.changes[i].path.bytes(keys)) { fail bad(60) }
+        }
+    }
+}
+
+// Merge the changes with the signed tree. A key strictly between two
+// disclosed keys is absent only when the gap contains no opaque subtree.
+priv fn invert(current: [MstItem], changes: [Change], keys: [u8], mut previous: Vec<MstItem>) fails { cbor.Error } {
+    let change: u64 = 0
+    let last: [u8] = []
+    let opaque = false
+    for i in 0..=current.len() {
+        let end = i == current.len()
+        if !end && current[i].path.size == 0 {
+            if opaque { fail bad(75) }
+            previous.push(current[i])
+            opaque = true
+            continue
+        }
+        let key = if end { b"" } else { current[i].path.bytes(keys) }
+        if !end && !(std.bytes.cmp(last, key) is .Less) { fail bad(35) }
+        while change < changes.len() {
+            let op = changes[change]
+            let path = op.path.bytes(keys)
+            if !end && !(std.bytes.cmp(path, key) is .Less) { break }
+            if opaque || op.after.is_some() { fail bad(40) }
+            let .Some(hash) = op.before else { fail bad(76) }
+            previous.push(MstItem { path: op.path, height: mst_height(path)?, hash })
+            change += 1
+        }
+        if end { break }
+        let item = current[i]
+        if change < changes.len() && std.bytes.eq(changes[change].path.bytes(keys), key) {
+            let op = changes[change]
+            if op.after != .Some(item.hash) { fail bad(38) }
+            if op.before is .Some(hash) { previous.push(MstItem { hash, ..item }) }
+            change += 1
+        } else { previous.push(item) }
+        last = key
+        opaque = false
+    }
+}
+
+priv fn emit_link(mut e: cbor.Encoder, hash: Option<MstHash>) {
+    if hash is .Some(h) {
+        e.raw(b"\xd8\x2a\x58\x25\x00\x01\x71\x12\x20")
+        e.raw(h.raw)
+    } else { e.null() }
+}
+
+// Split a sorted run at the keys belonging to this level. Recursing one
+// level at a time recreates empty intermediate nodes. A missing subtree may
+// occupy a whole child slot; merging it with a neighbour would need a proof.
+priv fn rebuild(items: [MstItem], keys: [u8], height: u64, mut pool: Vec<cbor.Encoder>) -> MstHash fails { cbor.Error } {
+    let n: u64 = 0
+    for item in items {
+        if item.height > height { fail bad(77) }
+        if item.height == height {
+            if item.path.size == 0 {
+                if items.len() != 1 { fail bad(78) }
+                return item.hash
+            }
+            n += 1
+        }
+    }
+    if n > MAX_NODE_ENTRIES { fail bad(68) }
+    // At most one encoder is checked out per level. Reuse them for the
+    // next child and subsequent commits, including empty intermediate nodes.
+    let e = pool.try_pop() ?? cbor.Encoder.with_capacity(52 + n * 108)
+    e.clear()
+    e.raw(b"\xa2\x61e")
+    e.array(n)
+    let left: Option<MstHash> = .None
+    let prev: [u8] = []
+    let i: u64 = 0
+    while i < items.len() {
+        let first = i
+        if items[i].height == height { i += 1 }
+        let start = i
+        while i < items.len() && items[i].height < height { i += 1 }
+        let child: Option<MstHash> = .None
+        if i > start {
+            if height == 0 { fail bad(77) }
+            child = .Some(rebuild(items[start..i], keys, height - 1, mut pool)?)
+        }
+        if first == start { left = child; continue }
+        let key = items[first].path.bytes(keys)
+        let p = common_prefix(prev, key)
+        e.raw(b"\xa4\x61k")
+        e.bytes(key[p..])
+        e.raw(b"\x61p")
+        e.u64(p)
+        e.raw(b"\x61t")
+        emit_link(mut e, child)
+        e.raw(b"\x61v")
+        emit_link(mut e, .Some(items[first].hash))
+        prev = key
+    }
+    e.raw(b"\x61l")
+    emit_link(mut e, left)
+    let hash = MstHash { raw: std.crypto.sha256(e.view_of()) }
+    pool.push(move e)
+    hash
+}
+
+fn Diff.prove(mut s: Diff, car: [u8], data: [u8], prior: MstHash) fails { cbor.Error } {
+    let root = mst_hash(data)?
+    // A revision-only commit can omit the unchanged tree altogether.
+    if s.changes.is_empty() {
+        if root != prior { fail bad(82) }
+        if !s.blocks.contains(root) { return }
+    }
+    walk_mst(mut s, car, root, .None)?
+    invert(s.current.view_of(), s.changes.view_of(), s.keys.view_of(), mut s.previous)?
+    if s.changes.is_empty() { return }
+    let height: u64 = 0
+    for item in s.previous { height = std.num.max(height, item.height) }
+    if rebuild(s.previous.view_of(), s.keys.view_of(), height, mut s.encoders)? != prior { fail bad(82) }
+}
+
+test "MST key heights match the repository specification" {
+    assert mst_height(b"")? == 0
+    assert mst_height(b"asdf")? == 0
+    assert mst_height(b"2653ae71")? == 0
+    assert mst_height(b"blue")? == 1
+    assert mst_height(b"88bfafc7")? == 2
+    assert mst_height(b"2a92d355")? == 4
+    assert mst_height(b"884976f5")? == 6
+    assert mst_height(b"app.bsky.feed.post/454397e440ec")? == 4
+    assert mst_height(b"app.bsky.feed.post/9adeb165882c")? == 8
+}

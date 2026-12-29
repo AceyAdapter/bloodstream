@@ -19,7 +19,7 @@ fn fetch_plc(a: u64, b: u64, c: u64, port: u64) -> KeyDocument
     raw.push_u64_be(b)
     raw.push_u64_be(c)
     let did = std.bytes.to_str(raw.view_of()) ?? fail bad(50)
-    let expires = std.sys.Clock.now() + 300000000000
+    let expires = std.sys.Clock.now() + PLC_TTL_NS
     KeyDocument { did: did.clone(), bytes: fetch_document(did, port)?, expires }
 }
 
@@ -37,6 +37,34 @@ fn commit_hint(mut doc: cbor.Doc, data: [u8]) -> str fails { cbor.Error } {
 }
 
 fn Verifier.cold(v: Verifier, did: str) -> bool needs { std.sys.Clock } {
+    if !v.isolation.targets.is_empty() && v.isolation.targets.contains(did) { return false }
     let .Some(head) = v.heads.get_view(did) else { return true }
-    std.sys.Clock.now() >= head.expires
+    !head.inactive && std.sys.Clock.now() >= head.expires
+}
+
+// With both opt-ins, a temporary outage before the first relay socket uses
+// the existing reconnect budget. Keep the restored cursor and archive open.
+// Never retry handshake rejections, TLS, address policy or cancellation.
+priv fn initial_relay(mut r: Resume, adaptive: bool) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    fails { http.WsConnError } {
+    let url = r.url()
+    let ms: i64 = 250
+    loop {
+        try {
+            return http.WsConn.connect(url, [], .None, relay_config(r.port))?
+        } catch {
+            http.WsConnError.Transport(err) => {
+                if !adaptive || !r.enabled || r.attempts >= 6 || std.tasks.scope_cancelled()
+                    || !(err is .Network || err is .NoAddress || err is .Timeout || err is .Short) {
+                    fail http.WsConnError.Transport(err)
+                }
+            },
+            other => fail other
+        }
+        r.attempts += 1
+        std.sys.Stdio.eprintln("bloodstream: startup reconnect ${r.attempts}/6 after relay sequence ${r.last}")
+        std.sys.Clock.sleep(std.time.millis(ms))
+        ms *= 2
+    }
 }

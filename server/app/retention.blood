@@ -1,0 +1,123 @@
+namespace fanout
+
+// Only offline compaction produces BLDSTRM4. A source-bound header, a
+// mandatory position record and entries for heads and pending repairs precede
+// the retained transactions. Every record extends the same SHA-256 chain.
+// These kinds are reserved for the prefix; valid_update rejects them.
+pub const CHECKPOINT: u8 = 20
+pub const CHECKPOINT_CONTROL: u8 = 21
+pub const CHECKPOINT_HEAD: u8 = 22
+pub const CHECKPOINT_QUARANTINE: u8 = 23
+pub const CHECKPOINT_BOOTSTRAP: u8 = 24
+pub const MAX_CHECKPOINT_ENTRIES: u32 = 1000000 + 4096 + 1
+pub const CHECKPOINT_SIZE: u64 = 49
+
+@derive(Copy)
+struct Checkpoint {
+    marker: bool = false
+    heads: u64 = 0
+    frames: u64 = 0
+    required_relay: u64 = 0
+    required_local: u64 = 0
+}
+
+fn Checkpoint.pending(c: Checkpoint) -> bool { c.marker || c.heads != 0 }
+fn Checkpoint.complete(c: Checkpoint) -> bool { !c.pending() && c.frames == 0 }
+
+// A torn write can only be repaired *after* the entire compacted suffix.
+// Even truncation at a valid frame boundary inside it must fail closed.
+fn Checkpoint.check_tip(mut c: Checkpoint, relay: u64, local: u64) fails { std.os.Errno } {
+    if c.frames == 0 { return }
+    if relay > c.required_relay || local > c.required_local { fail invalid() }
+    c.frames -= 1
+    if c.frames == 0 && (relay != c.required_relay || local != c.required_local) { fail invalid() }
+}
+
+fn Journal.restore_checkpoint(mut j: Journal, fd: std.os.Fd, at: u64,
+    mut offsets: ReplayIndex, mut updates: std.bytes.Bytes) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let size = [0u8; 4]
+    read_at(fd, mut size, at)?
+    let n = std.bytes.load_u32_be(size, 0).to_u64()
+    if n <= 17 || n > MAX_UPDATE { fail invalid() }
+    j.tx.clear()
+    j.tx.push_bytes(j.digest)
+    j.tx.push_bytes(size)
+    j.tx.resize(n + 64, 0)
+    read_at(fd, mut j.tx.slice_mut(36, n + 64), at + 4)?
+    let all = j.tx.view_of()
+    let digest = std.crypto.sha256(all[..n + 32])
+    if !std.bytes.eq(digest, all[n + 32..]) { fail invalid() }
+    let record = all[32..n + 32]
+    let relay = std.bytes.load_u64_be(record, 4)
+    let count = std.bytes.load_u32_be(record, 12).to_u64()
+    if j.checkpoint.marker {
+        if record[16] != CHECKPOINT || n != CHECKPOINT_SIZE || relay == 0 || count == 0
+            || count > MAX_CHECKPOINT_ENTRIES.to_u64() { fail invalid() }
+        let expired = std.bytes.load_u64_be(record, 17)
+        let last = std.bytes.load_u64_be(record, 25)
+        let tip = std.bytes.load_u64_be(record, 33)
+        let frames = std.bytes.load_u64_be(record, 41)
+        if relay > last || last > 9007199254740991 || expired > tip || tip > 9007199254740991 { fail invalid() }
+        if frames == 0 && (relay != last || expired != tip) { fail invalid() }
+        j.checkpoint = Checkpoint { heads: count, frames, required_relay: last, required_local: tip }
+        offsets.expired = expired
+        j.last = relay
+    } else {
+        if relay != j.last || count > 1 || (record[16] != CHECKPOINT_CONTROL && record[16] != CHECKPOINT_HEAD
+            && record[16] != CHECKPOINT_QUARANTINE && record[16] != CHECKPOINT_BOOTSTRAP) {
+            fail invalid()
+        }
+        j.checkpoint.heads -= 1
+    }
+    updates.push_bytes(record)
+    j.digest = digest
+    n + 32
+}
+
+// Write a new chain without re-encoding JSON or changing a sequence number.
+// The caller publishes only after a full read-back through JournalReader.
+pub struct CompactWriter {
+    priv writes: WriteBatch = WriteBatch {}
+    priv digest: [u8; 32] = [0; 32]
+}
+
+pub fn CompactWriter.new() -> CompactWriter { CompactWriter {} }
+
+pub fn CompactWriter.record(mut w: CompactWriter, fd: std.os.Fd, data: [u8])
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let hash = std.crypto.Sha256.new()
+    hash.update(w.digest)
+    hash.update(data)
+    w.digest = hash.finish()
+    w.writes.stage(fd, data)?
+    w.writes.stage(fd, w.digest)?
+}
+
+pub fn CompactWriter.begin(mut w: CompactWriter, fd: std.os.Fd, source: str,
+    relay: u64, heads: u64, expired: u64, last: u64, tip: u64, frames: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let header = std.bytes.Bytes.with_capacity(CHECKPOINT_SIZE)
+    header.push_bytes(b"BLDSTRM4")
+    header.push_bytes(std.crypto.sha256(source))
+    w.digest = std.crypto.sha256(header.view_of())
+    w.writes.stage(fd, header.view_of())?
+    header.clear()
+    header.push_u32_be(CHECKPOINT_SIZE.to_u32())
+    header.push_u64_be(relay)
+    header.push_u32_be(heads.to_u32())
+    header.push_byte(CHECKPOINT)
+    header.push_u64_be(expired)
+    header.push_u64_be(last)
+    header.push_u64_be(tip)
+    header.push_u64_be(frames)
+    w.record(fd, header.view_of())?
+}
+
+pub fn CompactWriter.copy_frame(mut w: CompactWriter, fd: std.os.Fd, reader: JournalReader)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let tx = reader.archive.journal.tx.view_of()
+    w.record(fd, tx[32..tx.len() - 32])?
+}
+
+pub fn CompactWriter.sync(mut w: CompactWriter, fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    w.writes.sync(fd)?
+}

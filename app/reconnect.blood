@@ -5,6 +5,11 @@ namespace sieve
 // sequence: a single commit may produce zero, one or many JSON lines.
 struct Resume {
     enabled: bool = false
+    durable: bool = false
+    resuming: bool = false
+    restored: u64 = 0
+    packet: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
     port: u64 = 0
     last: u64 = 0
     attempts: u64 = 0
@@ -21,17 +26,32 @@ fn relay_config(port: u64) -> http.WsDialConfig {
         client: http.WsClientConfig { max_frame_bytes: 4194304 } }
 }
 
-// Never silently fall back to the live tip after losing the replay window.
-// Apply the strict gap check only to the first frame on a resumed connection.
+// Verified frames supply the sequence directly from their parsed envelope.
+// Gaps are legal on a stream; use a conservative check at a reconnect.
+fn Resume.expected(r: Resume, seq: u64) -> bool {
+    seq > r.last && (!r.resuming || seq - r.last == 1)
+}
+
+fn Resume.accepted(mut r: Resume, seq: u64) {
+    r.last = seq
+    r.resuming = false
+    r.attempts = 0
+}
+
+fn Resume.url(r: Resume) -> str {
+    let url = relay_url(r.port)
+    if r.last > 0 { url.push("?cursor=${r.last}") }
+    url
+}
+
 fn Resume.accept(mut r: Resume, data: [u8]) -> bool needs { std.sys.Stdio } {
     if !r.enabled { return true }
     let item = route(mut r.doc, data, b"", false) ?? return false
-    if item.seq <= r.last || (r.attempts > 0 && r.last > 0 && item.seq - r.last != 1) {
+    if !r.expected(item.seq) {
         std.sys.Stdio.eprintln("bloodstream: unexpected relay sequence ${item.seq} after ${r.last}")
         return false
     }
-    r.last = item.seq
-    r.attempts = 0
+    r.accepted(item.seq)
     true
 }
 
@@ -39,8 +59,7 @@ fn Resume.redial(mut r: Resume, mut socket: http.WsConn) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup }
     fails { http.WsConnError } {
     if !r.enabled { return false }
-    let url = relay_url(r.port)
-    if r.last > 0 { url.push("?cursor=${r.last}") }
+    let url = r.url()
     while r.attempts < 6 {
         let ms: i64 = 250
         for _ in 0..r.attempts { ms *= 2 }
@@ -53,6 +72,7 @@ fn Resume.redial(mut r: Resume, mut socket: http.WsConn) -> bool
         }
         let old = std.mem.replace(mut socket, move next)
         old.abort()
+        r.resuming = r.last > 0
         return true
     }
     false

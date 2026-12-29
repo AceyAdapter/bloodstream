@@ -37,23 +37,31 @@ export function *expectedEvents(input) {
   }
 }
 
+// Rebuild the complete v2 message from independent AT Protocol decoders.
+// Callers supply the local event number, not the relay frame sequence.
+export function expectedMessage({kind, did, time, event}, seq) {
+  const micros = (time.match(/\.(\d+)/)?.[1] ?? '').padEnd(6, '0').slice(3, 6)
+  const utc = new Date(time).toISOString().slice(0, -1) + micros + 'Z'
+  const payload = {$type: `network.bsky.jetstream.subscribeEvents#${kind}`, seq, did, time: utc, witnessedAt: utc,
+    ...(kind === 'commit' ? event : {[kind]: event})}
+  return {$type: 'message', payload}
+}
+
 export function verifyReplay(input) {
   const current = run(input, ['events']).toString().trimEnd().split('\n')
   const legacy = run(input, ['events', '--legacy']).toString().trimEnd().split('\n')
   let n = 0, v1 = 0, first, last, frames = 0
   const counts = {}
   for (let i = 0; i < input.length; i += 4 + input.readUInt32BE(i)) frames++
-  for (const {kind, did, time, event, relaySeq} of expectedEvents(input)) {
+  for (const item of expectedEvents(input)) {
+    const {kind, did, time, event, relaySeq} = item
     const key = kind === 'commit' ? event.operation : kind
     counts[key] = (counts[key] ?? 0) + 1
     first ??= relaySeq
     last = relaySeq
     const actual = JSON.parse(current[n++])
     const micros = Number((time.match(/\.(\d+)/)?.[1] ?? '').padEnd(6, '0').slice(3, 6))
-    const utc = new Date(time).toISOString().slice(0, -1) + String(micros).padStart(3, '0') + 'Z'
-    const payload = {$type: `network.bsky.jetstream.subscribeEvents#${kind}`, seq: n, did, time: utc, witnessedAt: utc,
-      ...(kind === 'commit' ? event : {[kind]: event})}
-    if (!isDeepStrictEqual(actual, {$type: 'message', payload})) throw Error(`V2 mismatch at ${n}, ${kind}`)
+    if (!isDeepStrictEqual(actual, expectedMessage(item, n))) throw Error(`V2 mismatch at ${n}, ${kind}`)
     if (kind === 'sync') continue
     const time_us = Date.parse(time) * 1000 + micros
     if (!isDeepStrictEqual(JSON.parse(legacy[v1++]), {did, kind, time_us, cursor: n, [kind]: event})) {

@@ -3,27 +3,6 @@ namespace sieve
 // Recognize just the common single-create layout. Every literal includes
 // CBOR type/length headers. A miss at ANY step goes to the general decoder.
 // Opaque fields are bounded slices: no search through record or CAR bytes.
-@derive(Copy)
-priv struct Cursor {
-    priv at: u64 = 0
-}
-
-@inline(always)
-priv fn Cursor.take(mut c: Cursor, data: [u8], literal: [u8]) -> bool {
-    if !std.bytes.starts_with(data[c.at..], literal) { return false }
-    c.at += literal.len()
-    true
-}
-
-@inline(always)
-priv fn Cursor.cid(mut c: Cursor, data: [u8]) -> bool {
-    // Tag 42, bytes(37), zero prefix, CIDv1 DAG-CBOR SHA-256, 32 bytes.
-    if !c.take(data, b"\xd8\x2a\x58\x25\x00\x01\x71\x12\x20") { return false }
-    if data.len() - c.at < 32 { return false }
-    c.at += 32
-    true
-}
-
 @inline(always)
 priv fn Cursor.text(mut c: Cursor, data: [u8]) -> Option<[u8]> from { data } {
     if c.at == data.len() { return .None }
@@ -32,7 +11,7 @@ priv fn Cursor.text(mut c: Cursor, data: [u8]) -> Option<[u8]> from { data } {
     if tag < 0x60 || tag > 0x78 { return .None }
     let size = (tag - 0x60).to_u64()
     if tag == 0x78 {
-        if c.at == data.len() { return .None }
+        if c.at == data.len() || data[c.at] < 24 { return .None }
         size = data[c.at].to_u64()
         c.at += 1
     }
@@ -54,7 +33,6 @@ fn Span.bytes(s: Span, data: [u8]) -> [u8] from { data } {
     data[s.start.to_u64()..s.start.to_u64() + s.size.to_u64()]
 }
 
-@derive(Copy)
 struct Create {
     seq: u64
     cid: Span
@@ -63,6 +41,9 @@ struct Create {
     did: Span
     time: Span
     blocks: Span
+    since: Span
+    commit: Span
+    prev_data: Span
 }
 
 priv fn Cursor.last(c: Cursor, size: u64) -> Span {
@@ -74,6 +55,9 @@ fn single_create(data: [u8], prefix: [u8]) -> Option<Decision> {
     .Some(Decision { keep: wanted(item.path.bytes(data), prefix), seq: item.seq, specialized: true })
 }
 
+// Verification uses these spans too. Only recognize a canonical 12-field
+// body and three-field operation, with minimal integer and string widths.
+// The caller still has to check the field values, CAR, proof and signature.
 fn read_create(data: [u8]) -> Option<Create> {
     let c = Cursor {}
     if !c.take(data, b"\xa2\x61t\x67#commit\x62op\x01\xac\x63ops\x81\xa3\x63cid") { return .None }
@@ -87,6 +71,7 @@ fn read_create(data: [u8]) -> Option<Create> {
     let rev = c.last(r.len())
     if !c.take(data, b"\x63seq\x1b") || data.len() - c.at < 8 { return .None }
     let seq = std.bytes.load_u64_be(data, c.at)
+    if seq <= 0xffff_ffff { return .None }
     c.at += 8
     if !c.take(data, b"\x64repo") { return .None }
     let .Some(d) = c.text(data) else { return .None }
@@ -94,15 +79,19 @@ fn read_create(data: [u8]) -> Option<Create> {
     if !c.take(data, b"\x64time") { return .None }
     let .Some(t) = c.text(data) else { return .None }
     let time = c.last(t.len())
-    if !c.take(data, b"\x65blobs\x80\x65since") || c.text(data).is_none() { return .None }
+    if !c.take(data, b"\x65blobs\x80\x65since") { return .None }
+    let .Some(s) = c.text(data) else { return .None }
+    let since = c.last(s.len())
     if !c.take(data, b"\x66blocks\x59") || data.len() - c.at < 2 { return .None }
     let size = std.bytes.load_u16_be(data, c.at).to_u64()
     c.at += 2
-    if size > data.len() - c.at { return .None }
+    if size < 256 || size > data.len() - c.at { return .None }
     c.at += size
     let blocks = c.last(size)
     if !c.take(data, b"\x66commit") || !c.cid(data) { return .None }
+    let commit = c.last(36)
     if !c.take(data, b"\x66rebase\xf4\x66tooBig\xf4\x68prevData") || !c.cid(data) { return .None }
+    let prev_data = c.last(36)
     if c.at != data.len() { return .None }
-    .Some(Create { seq, cid, path, rev, did, time, blocks })
+    .Some(Create { seq, cid, path, rev, did, time, blocks, since, commit, prev_data })
 }

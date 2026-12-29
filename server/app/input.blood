@@ -1,6 +1,10 @@
 namespace fanout
 
-priv const LINE_LIMIT: u64 = 1024 * 1024
+pub const LINE_LIMIT: u64 = 1024 * 1024
+
+// A 128-level record can include a JSON $bytes or $link wrapper at the
+// leaf. Both wire formats put that record inside two envelope objects.
+const EVENT_JSON: std.json.ParseOptions = std.json.ParseOptions { max_depth: 130 }
 
 struct Frames {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -145,10 +149,11 @@ priv fn Input.publish_batch(mut input: Input, mut clients: Vec<Client>) needs { 
 }
 
 priv fn Input.deliver(mut input: Input, line: [u8], mut clients: Vec<Client>, v2: bool,
-    mut archive: Archive, fd: std.os.Fd, mut codec: Codec) -> bool needs { std.os.Libc } fails { std.os.Errno } {
-    try { input.doc.parse_bytes_into(line)? } catch { std.json.Bad { .. } => { return false } }
+    mut archive: Archive, fd: std.os.Fd, mut codec: Codec, replay: bool) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    try { input.doc.parse_bytes_into_with(line, EVENT_JSON)? } catch { std.json.Bad { .. } => { return false } }
     let .Some(e) = event(input.doc.root(), v2) else { return false }
-    if archive.enabled { archive.append(fd, line, input.doc)? }
+    if archive.enabled && !archive.append(fd, line, input.doc)? { return false }
+    if replay { return true }
     let payload = if archive.enabled { archive.appended_payload() } else { line }
     codec.ready = false
     input.stage(clients, e, payload, mut codec)?
@@ -167,19 +172,79 @@ priv fn Input.end_line(mut input: Input, mut clients: Vec<Client>, v2: bool, mut
     if n > 0 && input.line.byte(n - 1) == 13 { n -= 1 }
     if !input.dropping && n > 0 {
         let line = std.mem.replace(mut input.line, std.bytes.Bytes.new())
-        if input.deliver(line.view_of()[..n], mut clients, v2, mut archive, fd, mut codec)? {
+        if input.deliver(line.view_of()[..n], mut clients, v2, mut archive, fd, mut codec, false)? {
             input.events += 1
-        } else if archive.enabled { fail invalid() } else { input.skipped += 1 }
+        } else if archive.enabled {
+            archive.writes.sync(fd)?
+            fail invalid()
+        } else { input.skipped += 1 }
         input.line = line
     }
     input.line.clear()
     input.dropping = false
 }
 
+// In resumable mode the verifier sends length-prefixed frames, including
+// those with no JSON lines. Accumulate a complete packet before appending.
+// Each read can complete one large packet plus up to 64 KiB of smaller ones.
+priv fn Input.transactions(mut input: Input, data: [u8], mut clients: Vec<Client>, mut archive: Archive,
+    fd: std.os.Fd, mut codec: Codec) needs { std.os.Libc } fails { std.os.Errno } {
+    let first = archive.offsets.tip() + 1
+    let pending = std.mem.replace(mut input.line, std.bytes.Bytes.new())
+    pending.push_bytes(data)
+    let bytes = pending.view_of()
+    let at: u64 = 0
+    let replay = false
+    while bytes.len() - at >= 4 {
+        let n = std.bytes.load_u32_be(bytes, at).to_u64()
+        if n == 0 {
+            if at + 4 != bytes.len() { fail invalid() }
+            archive.writes.sync(fd)?
+            report_position(archive.journal.last)?
+            at += 4
+            break
+        }
+        if n < 8 || n > MAX_PACKET { fail invalid() }
+        if n > bytes.len() - at { break }
+        let stop = at + n
+        let start = at + 4
+        let end = start + std.bytes.load_u32_be(bytes, start).to_u64()
+        if end > stop { fail invalid() }
+        let meta = bytes[start..end]
+        let before = archive.offsets.tip()
+        archive.journal.begin(meta, before + 1)?
+        let expected = std.bytes.load_u32_be(meta, 12).to_u64()
+        // Never stage an entire large commit into every live output queue.
+        // Existing replay readers will see it in order through their cursors.
+        if at == 0 && n > 1048576 { replay = true }
+        at = end
+        while at < stop {
+            let nl = std.bytes.find_byte(bytes, at, stop, 10)
+            if nl == stop || nl == at || nl - at > LINE_LIMIT || archive.offsets.tip() - before >= expected { fail invalid() }
+            if !input.deliver(bytes[at..nl], mut clients, true, mut archive, fd, mut codec, replay)? { fail invalid() }
+            at = nl + 1
+        }
+        let count = archive.offsets.tip() - before
+        if count != expected { fail invalid() }
+        // The digest prefix in scratch is the size of the on-disk trailer.
+        archive.require_space(fd, archive.journal.tx.len())?
+        archive.end += archive.journal.finish(fd, mut archive.writes)?
+        input.events += count
+    }
+    if replay {
+        for i in 0..clients.len() {
+            if clients[i].open && !clients[i].closing && !clients[i].stalled && clients[i].filters.next == 0 {
+                clients[i].filters.next = first
+            }
+        }
+    }
+    pending.consume(at)
+    input.line = move pending
+}
+
 // One bounded read per poll turn. Discard overlong lines through their LF.
 fn Input.read(mut input: Input, mut clients: Vec<Client>, v2: bool, mut archive: Archive, fd: std.os.Fd, mut codec: Codec) -> bool
     needs { std.os.Libc } fails { std.os.Errno } {
-    let first = archive.end
     let bytes = [0u8; 65536]
     let count = try { std.os.Libc.read(0, mut bytes)? } catch {
         std.os.Errno { code } => {
@@ -188,9 +253,19 @@ fn Input.read(mut input: Input, mut clients: Vec<Client>, v2: bool, mut archive:
         }
     }
     input.group(clients)
+    if !archive.journal.source.is_empty() {
+        if count == 0 {
+            if !input.line.is_empty() { fail invalid() }
+            return false
+        }
+        input.transactions(bytes[..count.to_u64()], mut clients, mut archive, fd, mut codec)?
+        archive.writes.sync(fd)?
+        input.publish_batch(mut clients)?
+        return true
+    }
     if count == 0 {
         input.end_line(mut clients, v2, mut archive, fd, mut codec)?
-        if archive.end != first { std.os.sync(fd)? }
+        archive.writes.sync(fd)?
         input.publish_batch(mut clients)?
         return false
     }
@@ -200,7 +275,10 @@ fn Input.read(mut input: Input, mut clients: Vec<Client>, v2: bool, mut archive:
         let end = std.bytes.find_byte(bytes, at, size, 10)
         if !input.dropping {
             if input.line.len() + end - at > LINE_LIMIT {
-                if archive.enabled { fail invalid() }
+                if archive.enabled {
+                    archive.writes.sync(fd)?
+                    fail invalid()
+                }
                 input.skipped += 1
                 input.dropping = true
             } else { input.line.push_bytes(bytes[at..end]) }
@@ -209,7 +287,7 @@ fn Input.read(mut input: Input, mut clients: Vec<Client>, v2: bool, mut archive:
         at = end + 1
     }
     // Sync before any shared send. Individual queues flush on a later turn.
-    if archive.end != first { std.os.sync(fd)? }
+    archive.writes.sync(fd)?
     input.publish_batch(mut clients)?
     true
 }

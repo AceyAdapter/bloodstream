@@ -1,0 +1,14 @@
+[Unit]
+Description=Bloodstream local atproto feed
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=%h/.local/bin/bloodstream serve --reconnect
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

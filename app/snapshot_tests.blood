@@ -1,0 +1,129 @@
+namespace sieve
+
+// Synthetic secp256k1 signatures over three v3 commits: the empty tree,
+// a/k/z in order and the same tree with its child links swapped.
+priv const EMPTY_SIG: str = "XT2aWywQAmGuLyImjy8gmeSMDIA9b8XCUZJYMj7HTeoEue1BOWlDJs4TpXsBfd+3AZ0/uCAq93yCawAyzglgmQ"
+priv const ORDERED_SIG: str = "i6Ck0DpEqcOmuXOxoPoCsX/GYSBL+3BwTWpiLWleWz4i84R4aqTaBr5DVMURiBOolvJJ1PGXLLhJZxGub1K/Gw"
+priv const SWAPPED_SIG: str = "/xyW5qSgRksQjd+O569OI/k3UeCuEhmEsiGBY4iAXlsxH9MhFb8LhaOH+QNayci+BvDNOYDOmqaJdasK1jT4Vw"
+priv const SHARED_RECORD: [u8; 13] = b"\xa1\x65$type\x65a.b.c"
+
+priv fn test_hash(data: [u8]) -> MstHash {
+    MstHash { raw: std.crypto.sha256(data) }
+}
+
+priv fn test_node(key: [u8], left: Option<MstHash>, right: Option<MstHash>) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    e.raw(b"\xa2\x61e\x81\xa4\x61k")
+    e.bytes(key)
+    e.raw(b"\x61p\x00\x61t")
+    emit_link(mut e, right)
+    e.raw(b"\x61v")
+    emit_link(mut e, .Some(test_hash(SHARED_RECORD)))
+    e.raw(b"\x61l")
+    emit_link(mut e, left)
+    e.finish()
+}
+
+priv fn test_block(mut out: std.bytes.Bytes, data: [u8]) {
+    let size = data.len() + 36
+    assert size < 16384
+    if size >= 128 {
+        out.push_byte(((size & 127) | 128).to_u8())
+        size >>= 7
+    }
+    out.push_byte(size.to_u8())
+    out.push_bytes(b"\x01\x71\x12\x20")
+    out.push_bytes(std.crypto.sha256(data))
+    out.push_bytes(data)
+}
+
+priv fn test_car(node: [u8], signature: str) -> std.bytes.Bytes fails { std.Malformed } {
+    let commit = cbor.Encoder.new()
+    commit.raw(b"\xa6\x63did\x74did:web:fixture.test\x63rev\x6d2222222222222\x63sig")
+    commit.bytes(std.enc.base64_decode_vec(signature, .StandardNoPad)?)
+    commit.raw(b"\x64data")
+    emit_link(mut commit, .Some(test_hash(node)))
+    commit.raw(b"\x64prev\xf6\x67version\x03")
+    let car = std.bytes.Bytes.new()
+    car.push_bytes(b"\x3a\xa2\x65roots\x81\xd8\x2a\x58\x25\x00\x01\x71\x12\x20")
+    car.push_bytes(std.crypto.sha256(commit.view_of()))
+    car.push_bytes(b"\x67version\x01")
+    test_block(mut car, node)
+    test_block(mut car, commit.view_of())
+    car
+}
+
+priv fn test_snapshot(ctx: secp256k1.Context, car: [u8], start: u64, budget: u64)
+    -> Snapshot needs { Crypto, secp256k1.Native, std.sys.Clock } fails { cbor.Error } {
+    let doc = b"{\"id\":\"did:web:fixture.test\",\"service\":[{\"id\":\"#atproto_pds\",\"type\":\"AtprotoPersonalDataServer\",\"serviceEndpoint\":\"http://127.0.0.1:1\"}],\"verificationMethod\":[{\"id\":\"#atproto\",\"controller\":\"did:web:fixture.test\",\"type\":\"Multikey\",\"publicKeyMultibase\":\"zQ3shmcbQUdxiVofqtdzvdG1FT51AVbyCYrYTXbsjTz2JD3RK\"}]}"
+    let time = relay_time(b"2026-01-02T03:04:05Z", false, true)?
+    let key = parse_document(ctx, "did:web:fixture.test", doc, true)?
+    signed_snapshot(ctx, "did:web:fixture.test", car, key, time, start, budget)?
+}
+
+test "empty signed snapshot authenticates its head without producing rows" {
+    provide { Crypto, secp256k1.Native, std.sys.Clock.Fixed } {
+        let ctx = secp256k1.Context.open()?
+        defer ctx.close()
+        let empty = b"\xa2\x61e\x80\x61l\xf6"
+        let car = test_car(empty, EMPTY_SIG)?
+        let result = test_snapshot(ctx, car, 17, 0)?
+        assert result.count == 0 && result.rows.is_empty() && result.head.rev == "2222222222222"
+        assert mst_hash(result.head.root)? == test_hash(empty)
+        let at: u64 = 0
+        assert std.bytes.eq(result.head.commit, car_root(section(car, mut at)?)?)
+        let wrong = test_car(empty, ORDERED_SIG)?
+        assert (try test_snapshot(ctx, wrong, 0, 0)) is .Err(e) && e.at == 47
+    }
+}
+
+test "larger CARs are snapshot-only and even unreferenced raw blocks must match their CIDs" {
+    provide { Crypto, secp256k1.Native, std.sys.Clock.Fixed } {
+        let ctx = secp256k1.Context.open()?
+        defer ctx.close()
+        let car = test_car(b"\xa2\x61e\x80\x61l\xf6", EMPTY_SIG)?
+        let raw = Vec.zeroed_u8(2000000)
+        // varint(2000036), CIDv1, raw, SHA-256
+        car.push_bytes(b"\xa4\x89\x7a\x01\x55\x12\x20")
+        car.push_bytes(std.crypto.sha256(raw))
+        car.push_bytes(raw)
+        let relay = Diff {}
+        assert (try relay.index_car(car)) is .Err
+        assert test_snapshot(ctx, car, 0, 0)?.count == 0
+        car.set(car.len() - 1, 1)
+        assert (try test_snapshot(ctx, car, 0, 0)) is .Err
+    }
+}
+
+test "signed snapshot requires complete ordered subtrees and creates one row per path sharing a CID" {
+    provide { Crypto, secp256k1.Native, std.sys.Clock.Fixed } {
+        let ctx = secp256k1.Context.open()?
+        defer ctx.close()
+        let a = test_node(b"a.b.c/a", .None, .None)
+        let z = test_node(b"a.b.c/z", .None, .None)
+        let left: Option<MstHash> = .Some(test_hash(a))
+        let right: Option<MstHash> = .Some(test_hash(z))
+        let car = test_car(test_node(b"a.b.c/k", left, right), ORDERED_SIG)?
+        test_block(mut car, z)
+        assert (try test_snapshot(ctx, car, 0, 2048)) is .Err(e) && e.at == 67
+        test_block(mut car, a)
+        assert (try test_snapshot(ctx, car, 0, 2048)) is .Err(e) && e.at == 74
+        test_block(mut car, SHARED_RECORD)
+        assert (try test_snapshot(ctx, car, 9007199254740989, 2048)) is .Err(e) && e.at == 83
+        let result = test_snapshot(ctx, car, 27, 2048)?
+        assert (try test_snapshot(ctx, car, 27, result.rows.len() - 1)) is .Err(e) && e.at == 74
+        let rows = std.text.split(std.bytes.to_str(result.rows)?, "\n")
+        assert result.count == 3 && rows.len() == 4 && rows[3].is_empty()
+        let keys = ["a", "k", "z"]
+        for i in 0..3 {
+            assert rows[i].contains("\"seq\":${28 + i},\"time\":\"2026-01-02T03:04:05.000000Z\"")
+            assert rows[i].contains("\"rev\":\"2222222222222\",\"operation\":\"create\",\"collection\":\"a.b.c\",\"rkey\":\"${keys[i]}\"")
+            assert rows[i].contains("\"cid\":\"bafyreiaynucznnpa3ccmkzhkoxxpdojn4vbz4bjhwqukwipig4cj6evbqa\"")
+        }
+        let swapped = test_car(test_node(b"a.b.c/k", right, left), SWAPPED_SIG)?
+        test_block(mut swapped, a)
+        test_block(mut swapped, z)
+        test_block(mut swapped, SHARED_RECORD)
+        assert (try test_snapshot(ctx, swapped, 0, 2048)) is .Err(e) && e.at == 35
+    }
+}

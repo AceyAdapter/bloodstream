@@ -2,8 +2,12 @@ BLOOD ?= .toolchain/blood
 BIN = target/bloodstream
 export LIBRARY_PATH := $(abspath target/secp256k1)$(if $(LIBRARY_PATH),:$(LIBRARY_PATH))
 
-.PHONY: build check test relay native dictionary package toolchain blood-deps
+.PHONY: build check test test-client relay native dictionary runtime package toolchain blood-deps
 toolchain: .toolchain/blood
+
+ifeq ($(BLOOD),.toolchain/blood)
+build check relay: | .toolchain/blood
+endif
 
 .toolchain/blood:
 	test "$$(uname -sm)" = 'Linux x86_64'
@@ -23,6 +27,18 @@ target/v2.zdict:
 
 .DEFAULT_GOAL := build
 
+TAR = LC_ALL=C tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode='u+rwX,go+rX,go-w'
+NOTICES = .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt target/secp256k1/COPYING
+DEPLOY = deploy/README.md deploy/bloodstream.service
+RUNTIME = target/bloodstream-runtime-linux-x86_64.tar.gz
+
+# Standalone text feed. No dictionary, comparison builds or local state.
+runtime: build
+	$(TAR) --transform='flags=r;s|^target/bloodstream$$|bloodstream|;s|^\.toolchain/|licenses/blood/|;s|^target/secp256k1/|licenses/secp256k1/|;s|^|bloodstream/|' \
+	  -czf $(RUNTIME).tmp $(BIN) $(DEPLOY) $(NOTICES)
+	mv $(RUNTIME).tmp $(RUNTIME)
+	sha256sum $(RUNTIME)
+
 # Package the tested executables and source tree using an explicit file list.
 # Only rewrite archive member names; preserve relative symlink targets.
 package: dictionary
@@ -30,16 +46,18 @@ package: dictionary
 	test "$$(readlink bloodstream)" = target/bloodstream
 	test "$$(readlink target/sieve)" = bloodstream
 	test -x target/bloodstream && test -x target/relay && test -x server/target/fanout
-	LC_ALL=C tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 --mode='u+rwX,go+rX,go-w' \
+	$(TAR) \
 	  --transform='flags=r;s|^\.toolchain/|licenses/blood/|;s|^comparison/\.cache/upstream/|licenses/jetstream/|;s|^target/secp256k1/|licenses/secp256k1/|;s|^|bloodstream/|' \
 	  -czf target/bloodstream-linux-x86_64.tar.gz.tmp \
 	  Makefile .gitignore .gitattributes workspace.blood bloodstream live app/*.blood pkg/cbor/*.blood pkg/cbor/LICENSE pkg/cbor/README.md \
-	  ingest/client/*.blood ingest/setup ingest/secp256k1 target/secp256k1/COPYING server/app/*.blood server/workspace.blood server/Makefile \
+	  ingest/client/*.blood ingest/setup ingest/secp256k1 server/app/*.blood server/workspace.blood server/Makefile \
 	  server/*.mjs server/package*.json server/README.md *.mjs README.md SERVERS.md package*.json benchmarks/*.json benchmarks/*.md \
+	  AGENTS.md assets/bloodstream.svg server/usage.md $(DEPLOY) benchmarks/live/REPORT.md benchmarks/live/METHOD.md benchmarks/live/SHA256SUMS \
+	  benchmarks/live/aggregate.json benchmarks/live/conversion.json benchmarks/live/structure.json benchmarks/live/minutes.csv benchmarks/live/pairs.json \
 	  comparison/.gitignore comparison/README.md comparison/build comparison/run comparison/go-local \
-	  comparison/go.mod comparison/go.sum comparison/*.go comparison/decode.go.in comparison/servers/build \
+	  comparison/go.mod comparison/go.sum comparison/*.go comparison/subscriber/main.go comparison/decode.go.in comparison/servers/build \
 	  comparison/servers/fixture.go.in comparison/stream/replay.zig comparison/stream/compare.mjs \
-	  .toolchain/LICENSE .toolchain/THIRD-PARTY-NOTICES.md .toolchain/UNICODE-LICENSE.txt \
+	  $(NOTICES) \
 	  comparison/.cache/upstream/LICENSE-DUAL comparison/.cache/upstream/LICENSE-MIT comparison/.cache/upstream/LICENSE-APACHE \
 	  target/bloodstream target/relay target/sieve target/v2.zdict server/target/fanout
 	mv target/bloodstream-linux-x86_64.tar.gz.tmp target/bloodstream-linux-x86_64.tar.gz
@@ -61,9 +79,24 @@ test: check native dictionary
 	$(MAKE) -C server test
 	ORDER_CHECK=1 node server/verification.mjs
 	BLOOD_THREADS=1 ORDER_CHECK=1 node server/verification.mjs
+	node server/inversion.mjs
 	node server/keycache.mjs
 	node server/webdid.mjs
 	node server/reconnect.mjs
+	node server/reliability.mjs
+	node server/resume.mjs
+	node server/backfill.mjs
+	node server/retry.mjs
+	node server/adaptive.mjs
+	node server/isolation.mjs
+	node server/retention.mjs
+	node server/bootstrap.mjs
+
+# Optional: the upstream subscriber needs Go; the server and normal suite do not.
+test-client: dictionary
+	test -x $(BIN)
+	comparison/go-local build -mod=readonly -o .cache/subscriber ./subscriber
+	node server/jetstream-client.mjs
 
 blood-deps:
 	bash ingest/setup

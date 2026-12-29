@@ -1,0 +1,69 @@
+namespace fanout
+
+// Jetstream reserves the larger cursor values for Unix microseconds.
+const TIME_CURSOR: u64 = 1_000_000_000_000_000
+priv const TIME_BLOCK: u64 = 64
+
+// The converter can emit four-digit UTC years beyond Timestamp's signed
+// nanosecond range. Validate those clocks in a year with the same calendar
+// length and put back the difference in whole days, in microseconds.
+priv fn distant_witness(value: str) -> i64 {
+    let raw: [u8] = value
+    let date = std.time.parse_date(std.bytes.to_str(raw[..10]) ?? return 0) ?? return 0
+    if date.year < 2262 { return 0 }
+    let base = std.time.Date { year: if std.time.is_leap(date.year) { 2000 } else { 2001 }, ..date }
+    let shifted = std.time.format_date(base)
+    shifted.push(std.bytes.to_str(raw[10..]) ?? return 0)
+    let stamp = std.time.parse_rfc3339(shifted) ?? return 0
+    let days = std.time.days_from_civil(date) - std.time.days_from_civil(base)
+    if std.time.add_days(std.time.utc(stamp).date, days).year > 9999 { return 0 }
+    stamp.ns / 1000 + days * 86400000000
+}
+
+// Zero cannot reach a timestamp cursor. Neither display time nor fields
+// inside the record establish a boundary when witnessedAt is absent.
+fn witnessed_us(root: std.json.DocNode) -> i64 {
+    let .Some(payload) = root.get("payload") else { return 0 }
+    let value = field(payload, "witnessedAt")
+    if value.len() < 20 { return 0 }
+    let stamp = std.time.parse_rfc3339(value) ?? return distant_witness(value)
+    stamp.ns / 1000
+}
+
+// One running maximum per 64 positions, including the partial block. The
+// maxima stay sorted even when entire blocks arrive out of timestamp order.
+struct ReplayIndex {
+    // Last expired local position. Blocks and offsets cover only retained rows.
+    expired: u64 = 0
+    priv rows: Vec<u64> = []
+    priv high_us: Vec<i64> = []
+}
+
+fn ReplayIndex.tip(index: ReplayIndex) -> u64 { index.expired + index.rows.len() }
+
+fn ReplayIndex.for_seq(index: ReplayIndex, seq: u64) -> u64 { index.rows[seq - index.expired - 1] }
+
+fn ReplayIndex.clear(mut index: ReplayIndex) {
+    index.rows.clear()
+    index.high_us.clear()
+}
+
+fn ReplayIndex.push(mut index: ReplayIndex, at: u64, root: std.json.DocNode) {
+    let block = index.rows.len() / TIME_BLOCK
+    if block == index.high_us.len() {
+        let prior = if block == 0 { 0i64 } else { index.high_us[block - 1] }
+        index.high_us.push(prior)
+    }
+    let us = witnessed_us(root)
+    if us > index.high_us[block] { index.high_us[block] = us }
+    index.rows.push(at)
+}
+
+// Return a one-based position. A miss parks at the next append without
+// reading any rows. A hit needs at most one block to find the exact row.
+fn ReplayIndex.candidate(index: ReplayIndex, requested: i64) -> u64 {
+    let n = index.high_us.len()
+    if n == 0 || index.high_us[n - 1] < requested { return index.tip() + 1 }
+    let block = std.slice.partition_point(index.high_us, |high| high < requested)
+    index.expired + block * TIME_BLOCK + 1
+}

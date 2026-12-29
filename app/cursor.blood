@@ -1,0 +1,73 @@
+namespace sieve
+
+// Bounded matching for the fixed CBOR encodings in MST nodes and the
+// single-create router. Advance only over bytes present in the input.
+@derive(Copy)
+struct Cursor {
+    at: u64 = 0
+}
+
+@inline(always)
+fn Cursor.take(mut c: Cursor, data: [u8], literal: [u8]) -> bool {
+    if !std.bytes.starts_with(data[c.at..], literal) { return false }
+    c.at += literal.len()
+    true
+}
+
+@inline(always)
+fn Cursor.cid(mut c: Cursor, data: [u8]) -> bool {
+    // Tag 42, bytes(37), zero prefix, CIDv1 DAG-CBOR SHA-256, 32 bytes.
+    if !c.take(data, b"\xd8\x2a\x58\x25\x00\x01\x71\x12\x20") { return false }
+    if data.len() - c.at < 32 { return false }
+    c.at += 32
+    true
+}
+
+// Node counts, key lengths and prefix lengths all fit in 16 bits.
+// A wider CBOR argument would be overlong or out of range.
+@inline
+fn Cursor.small(mut c: Cursor, data: [u8], major: u8) -> u64 fails { cbor.Error } {
+    if c.at == data.len() { fail bad(c.at) }
+    let head = data[c.at]
+    c.at += 1
+    if (head & 0xe0) != major { fail bad(c.at) }
+    let ai = head & 31
+    if ai < 24 { return ai.to_u64() }
+    if ai == 24 && c.at < data.len() && data[c.at] >= 24 {
+        c.at += 1
+        return data[c.at - 1].to_u64()
+    }
+    if ai == 25 && data.len() - c.at >= 2 && data[c.at] != 0 {
+        c.at += 2
+        return std.bytes.load_u16_be(data, c.at - 2).to_u64()
+    }
+    fail bad(c.at)
+}
+
+priv fn reject_small(data: [u8]) {
+    let d = Cursor {}
+    assert (try d.small(data, 0)) is .Err
+}
+
+test "bounded CBOR arguments agree with the canonical encoder at width boundaries" {
+    for n in [0u64, 1, 23, 24, 25, 255, 256, 511, 1024, 65535] {
+        let e = cbor.Encoder.with_capacity(12)
+        e.array(n)
+        e.u64(n)
+        let d = Cursor {}
+        assert d.small(e.view_of(), 0x80)? == n
+        assert d.small(e.view_of(), 0)? == n
+        assert d.at == e.view_of().len()
+    }
+    reject_small(b"")
+    reject_small(b"\x18")
+    reject_small(b"\x18\x17")
+    reject_small(b"\x19")
+    reject_small(b"\x19\x01")
+    reject_small(b"\x19\x00\xff")
+    reject_small(b"\x1a\x00\x00\x01\x00")
+    reject_small(b"\x1a\x00\x01\x00\x00")
+    reject_small(b"\x1f")
+    reject_small(b"\x20")
+    reject_small(b"\x80")
+}

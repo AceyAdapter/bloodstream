@@ -4,12 +4,52 @@ namespace fanout
 // the in-memory offsets are rebuilt after restart. Never reuse a committed position.
 struct Archive {
     enabled: bool = false
-    offsets: Vec<u64> = []
+    offsets: ReplayIndex = ReplayIndex {}
     end: u64 = 0
+    max_bytes: u64 = 0
     scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    journal: Journal = Journal {}
+    writes: WriteBatch = WriteBatch {}
 }
 
 fn invalid() -> std.os.Errno { std.os.Errno { code: std.os.EINVAL } }
+
+// Include earlier staged writes in the budget. The next complete row or
+// transaction either fits in full or is never offered to the filesystem.
+fn Archive.require_space(mut a: Archive, fd: std.os.Fd, n: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    if a.max_bytes != 0 && (a.end > a.max_bytes || n > a.max_bytes - a.end) {
+        a.writes.sync(fd)?
+        fail std.os.Errno { code: std.os.EFBIG }
+    }
+}
+
+// Complete rows (or complete journal transactions) from one pipe read
+// share a write. Large records bypass this buffer. All offsets remain
+// private until sync succeeds, including after a direct write.
+struct WriteBatch {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv dirty: bool = false
+}
+
+priv fn WriteBatch.flush(mut batch: WriteBatch, fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    if batch.bytes.is_empty() { return }
+    std.os.write_all(fd, batch.bytes.view_of())?
+    batch.bytes.clear()
+}
+
+fn WriteBatch.stage(mut batch: WriteBatch, fd: std.os.Fd, data: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if batch.bytes.len() + data.len() > 65536 { batch.flush(fd)? }
+    if data.len() >= 65536 { std.os.write_all(fd, data)? }
+    else { batch.bytes.push_bytes(data) }
+    batch.dirty = true
+}
+
+fn WriteBatch.sync(mut batch: WriteBatch, fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    if !batch.dirty { return }
+    batch.flush(fd)?
+    std.os.sync(fd)?
+    batch.dirty = false
+}
 
 // A file sync alone does not persist a newly created directory entry.
 // Use the same directory descriptor for openat and sync, and finish both
@@ -20,6 +60,7 @@ fn Archive.open(mut a: Archive, path: str) -> std.os.Fd
     if path.ends_with("/") { fail invalid() }
     let parent = std.path.parent(path) ?? fail invalid()
     let name = std.path.file_name(path) ?? fail invalid()
+    if !a.journal.source.is_empty() { return a.open_journal(parent, name)? }
     let dir = std.os.DirFd.open_dir(if parent.is_empty() { "." } else { parent })?
     defer dir.close_quiet()
     let fd = dir.open_at_bytes(std.bytes.of_str(name).view_of(),
@@ -62,6 +103,7 @@ fn Archive.recover(mut a: Archive, mut fd: std.os.Fd)
     needs { std.os.Libc, Poll, std.sys.Stdio } fails { std.os.Errno } {
     let _ = Poll.lock(fd.borrow().raw_fd(), 6)?
     a.end = fd.lseek(0, 2)?
+    a.require_space(fd, 0)?
     if a.end == 0 {
         std.os.write_all(fd, b"BLDSTRM2")?
         std.os.sync(fd)?
@@ -71,8 +113,9 @@ fn Archive.recover(mut a: Archive, mut fd: std.os.Fd)
     read_at(fd, mut head, 0)?
     if !std.bytes.eq(head, b"BLDSTRM2") { fail invalid() }
     let at: u64 = 8
+    let doc = std.json.Doc.new()
     while at < a.end {
-        let n = a.load(fd, at, a.offsets.len() + 1)?
+        let n = a.load(fd, at, a.offsets.tip() + 1)?
         if n == 0 {
             std.sys.Stdio.eprintln("archive: recovering incomplete tail at $at")
             std.os.ftruncate(mut fd, at)?
@@ -81,21 +124,27 @@ fn Archive.recover(mut a: Archive, mut fd: std.os.Fd)
             a.end = at
             break
         }
-        a.offsets.push(at)
+        try { doc.parse_bytes_into_with(a.scratch.view_of()[..n], EVENT_JSON)? } catch {
+            std.json.Bad { .. } => fail invalid()
+        }
+        a.offsets.push(at, doc.root())
         at += n + 48
     }
 }
 
 // Archive mode takes the canonical v2 layout emitted by sieve. Require the
 // actual envelope sequence before any nested data; never edit a record field.
-fn Archive.append(mut a: Archive, fd: std.os.Fd, line: [u8], doc: std.json.Doc)
+// Invalid input returns false so the caller can sync earlier good rows.
+// Propagate storage errors immediately without retrying an uncertain write.
+fn Archive.append(mut a: Archive, fd: std.os.Fd, line: [u8], doc: std.json.Doc) -> bool
     needs { std.os.Libc } fails { std.os.Errno } {
-    let .Some(payload) = doc.root().get("payload") else { fail invalid() }
-    let .Some(did) = payload.get("did") else { fail invalid() }
-    let .Some(tag) = payload.get("$$type") else { fail invalid() }
-    let .Some(old) = payload.get("seq") else { fail invalid() }
-    if !(old.as_u64() is .Some(_)) { fail invalid() }
-    let seq = a.offsets.len() + 1
+    let .Some(payload) = doc.root().get("payload") else { return false }
+    let .Some(did) = payload.get("did") else { return false }
+    let .Some(tag) = payload.get("$$type") else { return false }
+    let .Some(old) = payload.get("seq") else { return false }
+    if !(old.as_u64() is .Some(_)) { return false }
+    let seq = a.offsets.tip() + 1
+    if seq > 9007199254740991 { fail invalid() }
     let buf = std.mem.replace(mut a.scratch, std.bytes.Bytes.new())
     // Reserve the header in the same reusable buffer as the JSON. Only
     // the middle slice is sent to subscribers, after the batch is synced.
@@ -108,20 +157,28 @@ fn Archive.append(mut a: Archive, fd: std.os.Fd, line: [u8], doc: std.json.Doc)
     let prefix = buf.len() - 16
     let skip = prefix + old.raw_bytes().len()
     if skip >= line.len() || line[skip] != 44 || !std.bytes.eq(line[..prefix], buf.view_of()[16..])
-        || !std.bytes.eq(line[prefix..skip], old.raw_bytes()) { fail invalid() }
+        || !std.bytes.eq(line[prefix..skip], old.raw_bytes()) { return false }
     buf.push_u64(seq)
     buf.push_bytes(line[skip..])
     let n = buf.len() - 16
-    if n > LINE_LIMIT { fail invalid() }
+    if n > LINE_LIMIT { return false }
     buf.put_u32_be(0, n.to_u32())
     buf.put_u32_be(4, (4294967295u64 - n).to_u32())
     buf.put_u64_be(8, seq)
     let checksum = std.crypto.sha256(buf.view_of()[16..])
     buf.push_bytes(checksum)
-    std.os.write_all(fd, buf.view_of())?
-    a.offsets.push(a.end)
-    a.end += n + 48
+    if a.journal.source.is_empty() {
+        a.require_space(fd, n + 48)?
+        a.writes.stage(fd, buf.view_of())?
+        a.offsets.push(a.end, doc.root())
+        a.end += n + 48
+    } else {
+        // The first 32 bytes of tx are the previous digest, held in memory.
+        a.offsets.push(a.end + a.journal.tx.len() - 32, doc.root())
+        a.journal.tx.push_bytes(buf.view_of())
+    }
     a.scratch = move buf
+    true
 }
 
 fn Archive.appended_payload(a: Archive) -> [u8] from { a } {
@@ -130,20 +187,30 @@ fn Archive.appended_payload(a: Archive) -> [u8] from { a } {
 
 fn Archive.pump(mut a: Archive, fd: std.os.Fd, mut c: Client, mut codec: Codec, mut doc: std.json.Doc)
     needs { std.os.Libc } fails { std.os.Errno } {
+    if c.filters.from_us != 0 {
+        if c.filters.next > a.offsets.tip() { return }
+        // An append can complete the block containing the old tip. Never
+        // back up over rows already ruled out while waiting for a witness.
+        let first = a.offsets.candidate(c.filters.from_us)
+        if first > c.filters.next { c.filters.next = first }
+    }
     let stop = c.filters.next + 64
-    while c.filters.next != 0 && c.filters.next <= a.offsets.len() && c.filters.next < stop
+    while c.filters.next != 0 && c.filters.next <= a.offsets.tip() && c.filters.next < stop
         && c.output.len() < 524288 && !c.closing && !c.stalled {
-        let pos = a.offsets[c.filters.next - 1]
+        let pos = a.offsets.for_seq(c.filters.next)
         let n = a.load(fd, pos, c.filters.next)?
         if n == 0 { fail invalid() }
         let line = a.scratch.view_of()[..n]
-        try { doc.parse_bytes_into(line)? } catch { std.json.Bad { .. } => fail invalid() }
+        try { doc.parse_bytes_into_with(line, EVENT_JSON)? } catch { std.json.Bad { .. } => fail invalid() }
         let .Some(e) = event(doc.root(), true) else { fail invalid() }
-        if c.filters.matches(e) {
+        // A hidden row still establishes the boundary. From there on only
+        // sequence order matters, even if the next witness time regresses.
+        if c.filters.from_us != 0 && witnessed_us(doc.root()) >= c.filters.from_us { c.filters.from_us = 0 }
+        if c.filters.from_us == 0 && c.filters.matches(e) {
             codec.ready = false
             c.publish(mut codec, line)?
         }
         c.filters.next += 1
     }
-    if c.filters.next > a.offsets.len() { c.filters.next = 0 }
+    if c.filters.next > a.offsets.tip() && c.filters.from_us == 0 { c.filters.next = 0 }
 }

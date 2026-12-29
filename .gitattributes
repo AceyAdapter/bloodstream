@@ -1,3 +1,4 @@
 pkg/cbor/** linguist-vendored
 benchmarks/*.json linguist-generated
+benchmarks/live/*.json linguist-generated
 *.blood text eol=lf

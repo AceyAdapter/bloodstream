@@ -139,7 +139,7 @@ if (format==='--archive') {
   const comparison=wins.every(n=>n===rows.length)
     ? `Bloodstream led on all four medians in all ${rows.length} conditions.`
     : `Bloodstream led ${wins[0]} of ${rows.length} conditions on median throughput, ${wins[1]} on CPU time, ${wins[2]} on peak RSS and ${wins[3]} on p99 latency.`
-  console.log(`\nIn the [${scope}](benchmarks/${report}.md), ${comparison} All ${deliveries.toLocaleString('en-US')} expected deliveries passed validation.`)
+  console.log(`\nIn the [${scope}](${report}.md), ${comparison} All ${deliveries.toLocaleString('en-US')} expected deliveries passed validation.`)
   if (rotations===12) console.log(`\n${detail}`)
 } else {
   const count=rotations===3?'three':'12'

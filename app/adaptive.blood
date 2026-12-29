@@ -1,0 +1,145 @@
+namespace sieve
+
+// One admission decision per HTTP attempt, including retries. Never hold the
+// lock over a sleep, a socket operation or a join. A fork can run inline.
+struct LookupRate {
+    ceiling: u64
+    width: u64
+    names: Map<u64, str> = Map.new()
+    active: u64 = 0
+    successes: u64 = 0
+    generation: u64 = 0
+    isolate: bool = false
+    until: u64 = 0
+    // Relay frame number, not worker completion order. Earlier lookups can
+    // still finish their retries when a later request has failed.
+    stop: u64 = std.u64.MAX
+}
+
+fn LookupRate.new(workers: u64) -> LookupRate {
+    LookupRate { ceiling: workers, width: std.num.min(workers, 4) }
+}
+
+priv fn LookupRate.slow(mut r: LookupRate, throttle: bool, deadline: u64) {
+    r.until = std.num.max(r.until, deadline)
+    r.width = if throttle { 1 } else { std.num.max(1, r.width / 2) }
+    r.successes = 0
+    r.generation += 1
+}
+
+priv fn LookupRate.success(mut r: LookupRate, generation: u64) {
+    // Pre-throttle successes must not reopen the window. One clean window
+    // earns one more slot, up to the operator's hard cap.
+    if generation != r.generation || r.width >= r.ceiling { return }
+    r.successes += 1
+    if r.successes >= r.width {
+        r.width += 1
+        r.successes = 0
+    }
+}
+
+priv fn lookup_width(rate: std.sync.Mutex<LookupRate>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    rate.with { mut r => if r.stop != std.u64.MAX || now < r.until { 0 } else { r.width } }
+}
+
+priv fn stop_lookups(rate: std.sync.Mutex<LookupRate>, index: u64) {
+    rate.with { mut r =>
+        if index == 0 || !r.isolate { r.stop = std.num.min(r.stop, index) }
+    }
+}
+
+priv fn stopped(rate: std.sync.Mutex<LookupRate>) -> bool {
+    rate.with { mut r => r.stop == 0 }
+}
+
+priv fn lookup_permit(rate: std.sync.Mutex<LookupRate>, index: u64) -> u64
+    needs { std.sys.Clock } fails { cbor.Error } {
+    loop {
+        if std.tasks.scope_cancelled() { fail bad(11) }
+        let now = std.sys.Clock.now()
+        let (delay, generation) = rate.with { mut r =>
+            if index >= r.stop { (std.u64.MAX, 0u64) }
+            else if now < r.until { (r.until - now, 0u64) }
+            // An earlier wave may still occupy slots after a reduction.
+            else if r.active >= r.width { (10_000_000u64, 0u64) }
+            else {
+                r.active += 1
+                (0u64, r.generation)
+            }
+        }
+        if delay == 0 { return generation }
+        if delay == std.u64.MAX { fail bad(11) }
+        std.sys.Clock.sleep(std.time.nanos(delay))
+        if std.sys.Clock.now() - now < delay { fail bad(11) }
+        // A sibling may have extended the cooldown during this sleep.
+    }
+}
+
+priv fn adaptive_document(port: u64, retries: u64, index: u64, rate: std.sync.Mutex<LookupRate>)
+    -> KeyDocument needs { http.Client, std.sys.Clock } fails { cbor.Error } {
+    errdefer stop_lookups(rate, index)
+    let name = rate.with { mut r => r.names.remove(index) }
+    let .Some(did) = name else { fail bad(10) }
+    adaptive_fetch(did, port, retries, index, rate)?
+}
+
+// Direct refreshes and repairs use the same admission limit as speculative
+// requests. They do not need a slot in the pending frame map.
+priv fn adaptive_fetch(did: str, port: u64, retries: u64, index: u64, rate: std.sync.Mutex<LookupRate>)
+    -> KeyDocument needs { http.Client, std.sys.Clock } fails { cbor.Error } {
+    let req = document_request(did, port)?
+    let left = std.num.min(retries, MAX_LOOKUP_RETRIES)
+    let backoff: u64 = 250_000_000
+    loop {
+        let generation = lookup_permit(rate, index)?
+        defer { rate.with { mut r => r.active -= 1 } }
+        let expires = std.sys.Clock.now() + PLC_TTL_NS
+        let result = try http.Client.open(req)
+        match move result {
+            .Err(err) => {
+                if !(err is .Request) || !err.is_retryable() || left == 0 { fail bad(11) }
+                let deadline = std.sys.Clock.now() + backoff
+                rate.with { mut r => r.slow(false, deadline) }
+            },
+            .Ok(opened) => {
+                let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+                defer http.Client.close_body_quiet(move body)
+                if status == 200 {
+                    let bytes = lookup_body(mut body, req.max_response_bytes)?
+                    rate.with { mut r => r.success(generation) }
+                    return KeyDocument { did: did.clone(), bytes, expires }
+                }
+                if !temporary_status(status) { fail bad(12) }
+                // Publish throttles on the head, even when the body stalls,
+                // is truncated, or this request has no remaining attempts.
+                let .Some(delay) = retry_delay(status, headers, backoff) else {
+                    // There is no safe time to admit *any* further attempt.
+                    stop_lookups(rate, 0)
+                    fail bad(12)
+                }
+                let deadline = std.sys.Clock.now() + delay
+                rate.with { mut r => r.slow(status == 429, deadline) }
+                if left == 0 { fail bad(12) }
+                let _ = lookup_body(mut body, req.max_response_bytes)?
+            }
+        }
+        left -= 1
+        backoff *= 2
+    }
+}
+
+test "adaptive identity window shrinks, ignores stale replies and recovers up to the cap" {
+    let rate = LookupRate.new(5)
+    assert rate.width == 4
+    rate.slow(false, 500)
+    assert rate.width == 2
+    rate.slow(true, 400)
+    assert rate.width == 1 && rate.until == 500
+    rate.success(1)
+    assert rate.width == 1
+    rate.success(2)
+    assert rate.width == 2
+    for _ in 0..16 { rate.success(2) }
+    assert rate.width == 5
+}
