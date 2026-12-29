@@ -30,4 +30,4 @@ jobs:
           BLOOD_CC: clang-18
         run: make test
       - name: Check published server measurements
-        run: node server/summary.mjs benchmarks/comparison-*.json benchmarks/shared*.json
+        run: node server/summary.mjs benchmarks/{comparison-,shared,load-,bytes-,small-}*.json

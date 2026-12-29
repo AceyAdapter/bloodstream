@@ -3,7 +3,19 @@
 import { parentPort, workerData } from 'node:worker_threads'
 import WebSocket from 'ws'
 import { once } from 'node:events'
-const {url, count, cids, sent, latency} = workerData
+const {url, count, cids, sent, latency, reference} = workerData
+const rows = []
+if (reference) {
+  const buf = Buffer.from(reference)
+  let start = 0
+  for (let i=0; i<cids.length; i++) {
+    const end = buf.indexOf(10,start)
+    if (end<=start) throw Error('invalid reference frame')
+    rows.push(buf.subarray(start,end))
+    start = end+1
+  }
+  if (start!==buf.length) throw Error('extra reference data')
+}
 const sockets = []
 let done = 0
 let bytes = 0
@@ -15,14 +27,20 @@ async function connect(index) {
   const seen = new Uint8Array(cids.length)
   let received = 0
   let prev = 0
-  ws.on('message', data => {
+  ws.on('message', (data,binary) => {
     const now = Number(process.hrtime.bigint())
-    const p = JSON.parse(data).payload
-    const id = Number(p.rkey.slice(2))
-    if (p.operation !== 'create' || !/^bs\d{8}$/.test(p.rkey) || seen[id] !== 0 ||
-        cids[id] !== p.cid || !(p.seq > prev) || !sent[id]) throw Error(`invalid event ${id} after ${received}`)
-    seen[id] = 1
-    prev = p.seq
+    if (binary) throw Error('expected a text frame')
+    let id = received
+    if (reference) {
+      if (!sent[id] || !data.equals(rows[id])) throw Error(`wrong payload at ${id}`)
+    } else {
+      const p = JSON.parse(data).payload
+      id = Number(p.rkey.slice(2))
+      if (p.operation !== 'create' || !/^bs\d{8}$/.test(p.rkey) || seen[id] !== 0 ||
+          cids[id] !== p.cid || !(p.seq > prev) || !sent[id]) throw Error(`invalid event ${id} after ${received}`)
+      seen[id] = 1
+      prev = p.seq
+    }
     latency[index * cids.length + id] = (now - sent[id]) / 1e6
     last = now
     bytes += data.length

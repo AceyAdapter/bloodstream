@@ -9,12 +9,12 @@ const median = values => {
   return (sorted[Math.floor((values.length-1)/2)] + sorted[Math.floor(values.length/2)])/2
 }
 for (const file of files) {
-  const {clients, commits, runs, target_commits_s, input_sha256, tick_hz} = JSON.parse(readFileSync(file))
+  const {clients, commits, runs, target_commits_s, input_sha256, tick_hz, client_validation} = JSON.parse(readFileSync(file))
   assert(runs.length>0)
   assert(Number.isInteger(clients) && clients>0 && Number.isInteger(commits) && commits>0)
   assert.match(input_sha256,/^[a-f0-9]{64}$/)
   assert(Number.isInteger(tick_hz) && tick_hz>0)
-  console.log(`${file}: ${clients} subscribers × ${commits} commits, ${target_commits_s ? target_commits_s+' commits/s' : 'burst'}`)
+  console.log(`${file}: ${clients} subscribers × ${commits} commits, ${target_commits_s ? target_commits_s+' commits/s' : 'burst'}, ${client_validation ?? 'parsed JSON'}`)
   const groups = Object.groupBy(runs,r=>r.name)
   const rows = []
   const count = runs.length / Object.keys(groups).length
@@ -25,6 +25,7 @@ for (const file of files) {
       assert(Number.isSafeInteger(t.bytes) && t.bytes>0)
       assert.equal(t.bytes, trials[0].bytes)
       assert(Number.isFinite(t.seconds) && t.seconds>0 && t.cpu_seconds>=0)
+      if (t.send_seconds !== undefined) assert(t.send_seconds>=0 && t.send_seconds<=t.seconds)
       assert.equal(t.deliveries_s, Math.round(t.deliveries/t.seconds))
       assert.equal(t.avg_cores, +(t.cpu_seconds/t.seconds).toFixed(2))
       assert(t.p50_ms>0 && t.p50_ms<=t.p95_ms && t.p95_ms<=t.p99_ms)
@@ -34,6 +35,9 @@ for (const file of files) {
     const row = {name, trials:trials.length, 'deliveries/s':mid('deliveries_s'),
       cpu_s:mid('cpu_seconds'), cores:mid('avg_cores'), peak_MiB:mid('peak_rss_kib',1024),
       p50_ms:mid('p50_ms'),p95_ms:mid('p95_ms'),p99_ms:mid('p99_ms')}
+    if (trials.every(t=>t.send_seconds!==undefined)) {
+      row.drain_ms = +median(trials.map(t=>(t.seconds-t.send_seconds)*1000)).toFixed(3)
+    }
     if (trials.every(t=>t.trace)) {
       row.first_p99_ms = median(trials.map(t=>t.trace.event_summary_ms.first[2]))
       row.spread_p99_ms = median(trials.map(t=>t.trace.event_summary_ms.spread[2]))

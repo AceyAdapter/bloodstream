@@ -18,10 +18,12 @@ const n = Number(size)
 const subscribers = Number(clients)
 const rate = Number(process.env.COMMITS_PER_SECOND || 0)
 const diagnostics = process.env.LATENCY_DETAIL === '1'
+const byteCheck = process.env.CHECK_BYTES === '1'
 assert(Number.isSafeInteger(rate) && rate >= 0)
 const order = names.split(',')
 const modes = ['bloodstream','bloodstream-baseline','bloodstream-no-archive','bloodstream-no-verify','jetstream','stream']
 assert(order.every(name=>modes.includes(name)),`server list must be comma-delimited: ${modes.join(',')}`)
+assert(!byteCheck || order.every(name=>name.startsWith('bloodstream')), 'CHECK_BYTES requires Bloodstream wire order and formatting')
 assert(dir && Number.isInteger(subscribers) && subscribers > 0 && subscribers <= 4096 &&
   Number.isInteger(n) && n > 0 && n <= 10000 && Number.isInteger(+repeats) && +repeats > 0)
 const input = readFileSync(resolve(dir, 'signed.frames'))
@@ -36,7 +38,17 @@ while (frames.length < n) {
 const capture = input.subarray(0, offset)
 const expected = spawnSync('target/sieve', ['events'], {input: capture, maxBuffer: 64 << 20})
 assert.equal(expected.status, 0)
-const cids = expected.stdout.toString().trim().split('\n').map(s => JSON.parse(s).payload.cid)
+const cids = expected.stdout.toString().trim().split('\n').map((s,i) => {
+  const p = JSON.parse(s).payload
+  assert.equal(p.operation,'create')
+  assert.equal(p.rkey,`bs${String(i).padStart(8,'0')}`)
+  assert.equal(p.seq,i+1)
+  return p.cid
+})
+// Optional client-cost experiment: keep validating every payload, but decode
+// expected JSON just once before timing. Only Bloodstream preserves this order.
+const reference = byteCheck ? new SharedArrayBuffer(expected.stdout.length) : null
+if (reference) new Uint8Array(reference).set(expected.stdout)
 assert.equal(cids.length, n)
 for (const [i, frame] of frames.entries()) {
   const [, event] = decodeAll(frame)
@@ -51,6 +63,7 @@ const path = '/xrpc/network.bsky.jetstream.subscribeEvents'
 const report = {clients: subscribers, commits: n, server_cpus: cores, tick_hz: ticks, node: process.version,
   input_sha256: createHash('sha256').update(capture).digest('hex'), runs: []}
 if (rate) report.target_commits_s = rate
+if (byteCheck) report.client_validation = 'ordered-bytes'
 const current = process.env.BLOODSTREAM_BIN || 'target/bloodstream'
 const baseline = process.env.BLOODSTREAM_BASELINE
 const digest = path => createHash('sha256').update(readFileSync(path)).digest('hex')
@@ -163,7 +176,7 @@ async function trial(name) {
     for (let i = 0; i < subscribers; i += 125) {
       const count = Math.min(subscribers - i, 125)
       const worker = new Worker(new URL('./load-client.mjs', import.meta.url), {workerData: {
-        url: 'ws://'+addr+path, count, sent, cids, latency: latency.subarray(i*n,(i+count)*n)}})
+        url: 'ws://'+addr+path, count, sent, cids, reference, latency: latency.subarray(i*n,(i+count)*n)}})
       workers.push(worker)
       const ok = Promise.withResolvers(), result = Promise.withResolvers()
       worker.on('error', failure.reject)

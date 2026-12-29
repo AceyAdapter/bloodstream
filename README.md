@@ -18,7 +18,9 @@ Turn the [AT Protocol firehose](https://docs.bsky.app/docs/advanced-guides/fireh
 
 Each trial sent 1,000 signed post creates to 1,000 subscribers. One post reaching all subscribers counts as 1,000 deliveries. The paced test sent 200 commits/s for five seconds. Numbers are medians of three trials per server on a Ryzen 7 6800H, using local relay and identity endpoints, unfiltered v2 text and four server cores. Bloodstream had verification and durable storage enabled. RSS covers both server processes and excludes kernel socket buffers and test clients.
 
-At **4,096 subscribers**, Bloodstream delivered all **12,288,000** expected messages across three bursts, with median throughput of **1.24 million deliveries/s**. Only Bloodstream was tested at that scale.
+**Subscriber count changes the result.** At [64 subscribers](SERVERS.md#smaller-audience-64-subscribers), Go and Zig were both faster: 292k and 284k deliveries/s versus Bloodstream's 115k. At **4,096 subscribers**, Bloodstream delivered all **12,288,000** expected messages across three bursts, with median throughput of **1.24 million deliveries/s**. Only Bloodstream was tested at that scale.
+
+In [longer runs with 1,000 subscribers](SERVERS.md#how-far-can-it-go), 800 posts/s kept p99 under 50 ms in all three trials. At 1,600 posts/s, client work mattered: median p99 was 754 ms when each subscriber parsed every JSON message and 49 ms when subscribers checked the same messages byte for byte against a prepared reference.
 
 Bloodstream is experimental. Go and Zig support more complete repository verification and recovery, and tail latency varied in earlier runs. [Method, raw trials and reproduction](SERVERS.md) · [Other implementations](benchmarks/CONVERSION.md#competing-tools-and-boundaries) · [Limitations](#scope)
 
@@ -76,7 +78,7 @@ Fetch the dictionary from `http://127.0.0.1:6008/xrpc/network.bsky.jetstream.get
 
 ## Development
 
-Tests use Node 24, the `zstd` CLI and local synthetic data. `make test` builds the server, standalone relay and fanout tools, runs Blood tests and checks conversion, WebSockets, archive recovery and compression against independent decoders.
+The [Linux test suite](https://github.com/AceyAdapter/bloodstream/actions/workflows/test.yml) uses Node 24, the `zstd` CLI and local synthetic data. `make test` builds the server, standalone relay and fanout tools, runs Blood tests and checks conversion, WebSockets, archive recovery and compression against independent decoders.
 
 ```sh
 npm ci --ignore-scripts
@@ -92,6 +94,8 @@ target/relay 1000 | ./bloodstream events app.bsky.feed.post
 ```
 
 `relay [COUNT] [RELAY_SEQ]` writes length-prefixed binary frames. `events` emits JSON lines, with optional `--legacy` and an exact collection. `filter` selects whole commits. The legacy `live` wrapper and `target/sieve` alias remain available.
+
+To package a tested Linux build locally, run `comparison/servers/build` to fetch the upstream dictionary licenses and build the Go comparison tools, then `make package`. The archive at `target/bloodstream-linux-x86_64.tar.gz` contains the existing Linux binaries, dictionary, sources, tests and reports. Go is only needed for comparison tooling.
 
 - [Full server measurements and signed fixture tests](SERVERS.md)
 - [Conversion benchmarks and related projects](benchmarks/CONVERSION.md)
