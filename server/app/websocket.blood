@@ -1,0 +1,178 @@
+namespace fanout
+
+const HEADER_LIMIT: u64 = 16384
+const QUEUE_LIMIT: u64 = 2 * 1024 * 1024
+
+priv fn has_upgrade(value: str) -> bool {
+    for token in std.text.split(value, ",") {
+        if std.text.ascii_lower_str(std.text.trim(token)) == "upgrade" { return true }
+    }
+    false
+}
+
+priv fn upgrade(mut c: Client, request: str, v2: bool, archive: Archive, codec: Codec) -> u16 fails { std.Malformed, std.NotFound } {
+    let lines = std.text.split(request, "\r\n")
+    if lines.len() < 2 { return 400 }
+    let start = std.text.split(lines[0], " ")
+    if start.len() != 3 || start[0] != "GET" || start[2] != "HTTP/1.1" { return 400 }
+    let target = std.text.splitn(start[1], "?", 2)
+    let download = v2 && codec.id != 0 && target[0] == "/xrpc/network.bsky.jetstream.getZstdDictionary"
+    if !download && target[0] != (if v2 { XRPC } else { "/subscribe" }) { return 404 }
+    if !download && target.len() == 2 && !c.filters.parse(target[1], v2, archive, codec.id)? { return 400 }
+
+    let connection = false
+    let websocket = false
+    let version = false
+    let host = false
+    let key = ""
+    for i in 1..lines.len() {
+        let pair = std.text.splitn(lines[i], ":", 2)
+        if pair.len() != 2 { return 400 }
+        let name = std.text.ascii_lower_str(pair[0])
+        let value = std.text.trim(pair[1])
+        if name == "host" {
+            let parts = std.text.splitn(value, ":", 2)
+            if host || (parts[0] != "127.0.0.1" && parts[0] != "localhost") { return 403 }
+            host = true
+        } else if name == "origin" {
+            // This local stream is intended for CLI subscribers, never arbitrary web pages.
+            return 403
+        } else if name == "connection" {
+            connection = has_upgrade(value)
+        } else if name == "upgrade" {
+            websocket = std.text.ascii_lower_str(value) == "websocket"
+        } else if name == "sec-websocket-version" {
+            version = value == "13"
+        } else if name == "sec-websocket-key" {
+            if !key.is_empty() || value.len() != 24 { return 400 }
+            let decoded = std.enc.base64_decode_vec(value, .Standard)?
+            if decoded.len() != 16 { return 400 }
+            key = value
+        }
+    }
+    if download && host {
+        if target.len() == 2 && target[1] != "id=${codec.id}" { return 404 }
+        c.output.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nX-Zstd-Dictionary-Id: ${codec.id}\r\nContent-Length: ${codec.dict.len()}\r\n\r\n")
+        c.output.push_bytes(codec.dict.view_of())
+        c.closing = true
+        return 200
+    }
+    if !connection || !websocket || !version || !host || key.is_empty() { return 400 }
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let accept = std.enc.base64_str(digest, .Standard)
+    c.output.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+    c.open = true
+    101
+}
+
+fn Client.reject(mut c: Client, status: u16) {
+    let reason = match status {
+        404 => "Not Found",
+        403 => "Forbidden",
+        431 => "Request Header Fields Too Large",
+        _ => "Bad Request"
+    }
+    c.output.push_str("HTTP/1.1 $status $reason\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    c.closing = true
+}
+
+fn Client.frame(mut c: Client, first: u8, payload: [u8]) {
+    if c.output.len() + payload.len() + 10 > QUEUE_LIMIT {
+        c.stalled = true
+        return
+    }
+    append_frame(mut c.output, first, payload)
+}
+
+fn append_frame(mut out: std.bytes.Bytes, first: u8, payload: [u8]) {
+    let n = payload.len()
+    out.push_byte(first)
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+}
+
+fn Client.finish(mut c: Client, code: u16) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u16_be(code)
+    c.frame(0x88, bytes.view_of())
+    c.closing = true
+}
+
+priv fn valid_code(code: u16) -> bool {
+    (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006)
+        || (code >= 3000 && code <= 4999)
+}
+
+// Only masked, unfragmented control frames are accepted. This endpoint is receive-only.
+priv fn Client.controls(mut c: Client) {
+    let at: u64 = 0
+    while c.input.len() - at >= 2 {
+        let first = c.input.byte(at)
+        let second = c.input.byte(at + 1)
+        let len = (second & 127).to_u64()
+        if second < 128 || len > 125 || (first != 0x88 && first != 0x89 && first != 0x8a) {
+            c.finish(1002)
+            return
+        }
+        if c.input.len() - at < len + 6 { break }
+        if first != 0x8a {
+            let data = std.bytes.Bytes.with_capacity(len)
+            for i in 0..len {
+                data.push_byte(c.input.byte(at + 6 + i) ^ c.input.byte(at + 2 + (i % 4)))
+            }
+            if first == 0x88 {
+                if len == 1 || (len >= 2 && !valid_code(std.bytes.load_u16_be(data.view_of(), 0))) {
+                    c.finish(1002)
+                } else if len >= 2 && !std.bytes.is_valid_utf8(data.view_of()[2..]) {
+                    c.finish(1007)
+                } else {
+                    c.frame(0x88, data.view_of())
+                    c.closing = true
+                }
+                return
+            }
+            c.frame(0x8a, data.view_of())
+        }
+        at += 6 + len
+    }
+    c.input.consume(at)
+}
+
+fn Client.receive(mut c: Client, v2: bool, archive: Archive, codec: Codec) -> bool needs { std.os.Libc } {
+    let n = try { c.input.read_from_fd_upto(c.fd, 4096)? } catch {
+        std.os.Errno { code } => { return code == std.os.EAGAIN }
+    }
+    if n == 0 { return false }
+    if !c.open {
+        let size = c.input.len()
+        let end = std.bytes.find(c.input.view_of(), 0, size, b"\r\n\r\n")
+        if end == size && size < HEADER_LIMIT { return true }
+        if end + 4 > HEADER_LIMIT {
+            c.reject(431)
+            return true
+        }
+        let status: u16 = try {
+            let request = c.input.to_str_range(0, end)?
+            upgrade(mut c, request, v2, archive, codec)?
+        } catch {
+            std.Malformed { .. } => 400,
+            std.NotFound {} => 400
+        }
+        if status == 200 { return true }
+        if status != 101 {
+            c.reject(status)
+            return true
+        }
+        c.input.consume(end + 4)
+    }
+    c.controls()
+    true
+}

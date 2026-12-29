@@ -1,0 +1,96 @@
+namespace fanout
+
+const XRPC: str = "/xrpc/network.bsky.jetstream.subscribeEvents"
+priv const TAG: str = "network.bsky.jetstream.subscribeEvents#"
+
+struct Filters {
+    next: u64 = 0
+    compressed: bool = false
+    exact: Vec<str> = []
+    prefixes: Vec<str> = []
+    dids: Vec<str> = []
+    kinds: Vec<str> = []
+}
+
+priv fn known(kind: str) -> bool {
+    kind == "commit" || kind == "account" || kind == "identity" || kind == "sync"
+}
+
+// Decode each repeated field separately, so escaped separators stay in the value.
+fn Filters.parse(mut f: Filters, query: str, v2: bool, archive: Archive, dict: u32) -> bool fails { std.Malformed, std.NotFound } {
+    let at: u64 = 0
+    while at < query.len() {
+        let p = std.url.next_param(query, mut at)?
+        if p.value.is_empty() { return false }
+        if p.key == (if v2 { "collections" } else { "wantedCollections" }) {
+            if f.exact.len() + f.prefixes.len() >= 100 { return false }
+            if p.value.len() > 2 && p.value.ends_with(".*") {
+                let prefix = std.text.strip_suffix(p.value, "*")?
+                if prefix.contains("*") { return false }
+                f.prefixes.push(prefix)
+            } else {
+                if p.value.contains("*") { return false }
+                f.exact.push(p.value)
+            }
+        } else if p.key == (if v2 { "dids" } else { "wantedDids" }) {
+            if f.dids.len() >= 256 { return false }
+            f.dids.push(p.value)
+        } else if v2 && archive.enabled && p.key == "cursor" && f.next == 0 {
+            let n = std.num.parse_u64(p.value) ?? return false
+            if n > archive.offsets.len() + 1 { return false }
+            f.next = if n == 0 { 1 } else { n }
+        } else if v2 && dict != 0 && p.key == "zstdDictionary" && !f.compressed {
+            if p.value != "$dict" { return false }
+            f.compressed = true
+        } else if v2 && p.key == "kinds" {
+            if !known(p.value) || f.kinds.len() >= 4 { return false }
+            f.kinds.push(p.value)
+        } else { return false }
+    }
+    true
+}
+
+struct Event {
+    kind: str
+    did: str
+    collection: str = ""
+}
+
+fn Filters.matches(f: Filters, e: Event) -> bool {
+    if !f.dids.is_empty() && !f.dids.contains(e.did) { return false }
+    if !f.kinds.is_empty() && !f.kinds.contains(e.kind) { return false }
+    if e.kind != "commit" || (f.exact.is_empty() && f.prefixes.is_empty()) { return true }
+    if f.exact.contains(e.collection) { return true }
+    for prefix in f.prefixes {
+        if e.collection.len() > prefix.len() && e.collection.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn field(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) { return v.as_str() ?? "" }
+    ""
+}
+
+fn event(root: std.json.DocNode, v2: bool) -> Option<Event> {
+    if v2 {
+        if field(root, "$$type") != "message" { return .None }
+        let .Some(payload) = root.get("payload") else { return .None }
+        let tag = field(payload, "$$type")
+        if !tag.starts_with(TAG) { return .None }
+        let kind = tag[TAG.len()..].clone()
+        let did = field(payload, "did")
+        if !known(kind) || did.is_empty() { return .None }
+        let collection = field(payload, "collection")
+        if kind == "commit" && collection.is_empty() { return .None }
+        return .Some(Event { kind, did, collection })
+    }
+    let kind = field(root, "kind")
+    let did = field(root, "did")
+    if !known(kind) || did.is_empty() { return .None }
+    if kind != "commit" { return .Some(Event { kind, did }) }
+    let .Some(commit) = root.get("commit") else { return .None }
+    let collection = field(commit, "collection")
+    if collection.is_empty() { return .None }
+    .Some(Event { kind, did, collection })
+}

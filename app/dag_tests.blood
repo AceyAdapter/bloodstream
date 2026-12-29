@@ -1,0 +1,92 @@
+namespace sieve
+
+priv fn reject_record(data: [u8]) {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"prefix")
+    assert (try append_record(mut out, data)) is .Err
+    assert std.bytes.eq(out.view_of(), b"prefix")
+}
+
+test "DAG records preserve nested values, null, empty containers and signed integer limits" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"\xa3\x61z\x89\xf4\xf5\xf6\x80\xa0\x00\x20")
+    data.push_bytes(b"\x1b\x7f\xff\xff\xff\xff\xff\xff\xff\x3b\x7f\xff\xff\xff\xff\xff\xff\xff")
+    data.push_bytes(b"\x62aa\xa1\x61\"\x62\\\n\x65$type\x64test")
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(b"record:")
+    let before = std.perf.heap_allocs()
+    append_record(mut out, data.view_of())?
+    assert std.perf.heap_allocs() == before
+    assert std.bytes.eq(out.view_of(),
+        b"record:{\"z\":[false,true,null,[],{},0,-1,9223372036854775807,-9223372036854775808],\"aa\":{\"\\\"\":\"\\\\\\n\"},\"$type\":\"test\"}")
+    for n in 0..data.len() { reject_record(data.view_of()[0..n]) }
+    data.push_byte(0)
+    reject_record(data.view_of())
+}
+
+test "DAG strings quote controls and retain UTF-8" {
+    let out = std.bytes.Bytes.new()
+    append_string(mut out, b"\x00\x08\t\n\x0c\r\x1f\"\\/\xf0\x9f\xa6\x8b")
+    append_string(mut out, b"")
+    assert std.bytes.eq(out.view_of(), b"\"\\u0000\\b\\t\\n\\f\\r\\u001f\\\"\\\\/\xf0\x9f\xa6\x8b\"\"\"")
+}
+
+test "DAG CIDv1 multibase, blob links and raw standard base64 append without allocations" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"\xa2\x63ref\xd8\x2a\x58\x25\x00\x01\x55\x12\x200123456789abcdef0123456789abcdef")
+    data.push_bytes(b"\x64data\x85\x40\x41\xff\x42\xfb\xff\x43abc\x58\x32")
+    for i in 0..50 { data.push_byte(i.to_u8()) }
+    let out = std.bytes.Bytes.with_capacity(512)
+    let before = std.perf.heap_allocs()
+    append_cid(mut out, b"\x01\x71\x12\x200123456789abcdef0123456789abcdef")
+    append_record(mut out, data.view_of())?
+    assert std.perf.heap_allocs() == before
+    assert std.bytes.eq(out.view_of()[0..59], b"bafyreibqgezdgnbvgy3tqolbmjrwizlggaytemzugu3doobzmfrggzdfmy")
+    assert std.bytes.eq(out.view_of()[59..],
+        b"{\"ref\":{\"$link\":\"bafkreibqgezdgnbvgy3tqolbmjrwizlggaytemzugu3doobzmfrggzdfmy\"},\"data\":[{\"$bytes\":\"\"},{\"$bytes\":\"/w\"},{\"$bytes\":\"+/8\"},{\"$bytes\":\"YWJj\"},{\"$bytes\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDE\"}]}")
+}
+
+test "DAG links require tag 42, the zero prefix and a complete AT Protocol CID" {
+    reject_record(b"\xa1\x61a\xd8\x2a\x61x")
+    reject_record(b"\xa1\x61a\xd8\x2a\x40")
+    reject_record(b"\xa1\x61a\xd8\x2a\x45\x00\x01\x71\x12\x20")
+    let link = std.bytes.Bytes.new()
+    link.push_bytes(b"\xa1\x61a\xd8\x2a\x58\x25\x00\x01\x71\x12\x200123456789abcdef0123456789abcdef")
+    let out = std.bytes.Bytes.new()
+    append_record(mut out, link.view_of())?
+    for i in 4..12 {
+        let old = link.byte(i)
+        link.set(i, 0xff)
+        reject_record(link.view_of())
+        link.set(i, old)
+    }
+}
+
+test "DAG rejects invalid roots, noncanonical maps, unsupported scalars and integer overflow" {
+    reject_record(b"\x80")
+    reject_record(b"\xf6")
+    reject_record(b"\xbf\xff")
+    reject_record(b"\xa1\x01\x00")
+    reject_record(b"\xa1\x61x\xa2\x60\x01\x60\x02")
+    reject_record(b"\xa2\x61b\x00\x61a\x00")
+    reject_record(b"\xa2\x62aa\x00\x61z\x00")
+    reject_record(b"\xa1\x61x\x61\xff")
+    reject_record(b"\xa1\x61x\x18\x01")
+    reject_record(b"\xa1\x61x\xf9\x3c\x00")
+    reject_record(b"\xa1\x61x\xf7")
+    reject_record(b"\xa1\x61x\xff")
+    reject_record(b"\xa1\x61x\x1b\x80\x00\x00\x00\x00\x00\x00\x00")
+    reject_record(b"\xa1\x61x\x3b\x80\x00\x00\x00\x00\x00\x00\x00")
+}
+
+test "DAG limits depth including the root and leaf" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(b"\xa1\x61a")
+    for _ in 0..126 { data.push_byte(0x81) }
+    data.push_byte(0x80)
+    let out = std.bytes.Bytes.new()
+    append_record(mut out, data.view_of())?
+    data.set(data.len() - 1, 0x81)
+    data.push_byte(0x80)
+    assert (try append_record(mut out, data.view_of())) is .Err(e) && e.fault is .DepthLimit
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "sieve"
+    src: "."
+    entry: "sieve.main"
+    deps: [
+        Dep { name: "cbor" },
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "fanout", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Stdio] }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["EC_KEY_new_by_curve_name", "EC_KEY_free", "EC_KEY_oct2key", "EC_KEY_check_key", "ECDSA_verify"]
+        linux: Link { libs: ["crypto"] }
+    } }
+}

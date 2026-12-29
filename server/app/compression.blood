@@ -1,0 +1,31 @@
+namespace fanout
+
+struct Codec {
+    encoder: std.compress.zstd.Encoder = std.compress.zstd.Encoder.new()
+    dict: std.bytes.Bytes = std.bytes.Bytes.new()
+    id: u32 = 0
+    ready: bool = false
+    encoded: Vec<u8> = []
+}
+
+fn Codec.init(mut codec: Codec, path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if path.is_empty() { return }
+    std.os.read_file(path, mut codec.dict)?
+    if codec.dict.len() > 1048576 { fail invalid() }
+    let dict = std.compress.zstd.Dict.parse(codec.dict.view_of()) ?? fail invalid()
+    codec.id = dict.id()
+    if codec.id == 0 { fail invalid() }
+    codec.encoder = std.compress.zstd.Encoder.with_dict(std.compress.zstd.EncodeOptions.small(), dict)
+}
+
+fn Client.publish(mut c: Client, mut codec: Codec, line: [u8]) fails { std.os.Errno } {
+    if !c.filters.compressed { c.frame(0x81, line); return }
+    if !codec.ready {
+        codec.encoded.clear()
+        codec.encoder.reset()
+        codec.encoder.push(line, mut codec.encoded)
+        codec.encoder.finish_reuse(mut codec.encoded) ?? fail invalid()
+        codec.ready = true
+    }
+    c.frame(0x82, codec.encoded.view_of())
+}

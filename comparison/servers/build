@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+src=.cache/upstream
+rev=ac0b08fbc23dba3a101d7b6253b31fadd3d3858b
+mkdir -p .cache ../target
+if [[ ! -d $src ]]; then
+    git clone -q --depth 1 -b v0.4.9 https://github.com/bluesky-social/jetstream "$src"
+fi
+test "$(git -C "$src" rev-parse HEAD)" = "$rev"
+./go-local build -C "$src" -trimpath -buildvcs=false -o ../jetstream ./cmd/jetstream
+stage=$(mktemp -d "$src/cmd/fixture.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+cp servers/fixture.go.in "$stage/fixture.go"
+./go-local build -C "$src" -trimpath -buildvcs=false -o ../fixture "./cmd/${stage##*/}"
+dict="$src/internal/subscribe/dictionaries/subscribe_events_20260811.zdict"
+echo "f631a689a829b84b042ba45bcd7a7c2f792467192c5832fcfc1fc48afbec96aa  $dict" | sha256sum -c -
+cp "$dict" ../target/v2.zdict

@@ -1,0 +1,171 @@
+namespace sieve
+
+// An independent signature and signed-tree proof gate. It deliberately stops
+// on incomplete proofs, sync requests and discontinuities instead of guessing.
+struct Head {
+    rev: str = ""
+    root: Vec<u8> = []
+    key: Vec<u8> = []
+    expires: u64 = 0
+}
+
+struct Verifier {
+    heads: Map<str, Head> = Map.new()
+    port: u64 = 0
+}
+
+priv fn link(d: cbor.Doc, id: cbor.NodeId, body: [u8], name: str) -> [u8] from { d, body } fails { cbor.Error } {
+    let .Some(tag) = d.get_text(id, body, name) else { fail bad(20) }
+    if d.tag_number(tag) != .Some(42) { fail bad(21) }
+    let .Some(child) = d.tag_child(tag) else { fail bad(22) }
+    let .Some(bytes) = d.as_bytes(child, body) else { fail bad(23) }
+    if bytes.len() != 37 || bytes[0] != 0 { fail bad(24) }
+    bytes[1..]
+}
+
+priv fn cid_link(mut d: cbor.Decoder, bytes: [u8]) -> [u8] from { bytes } fails { cbor.Error } {
+    if d.tag(bytes)? != 42 { fail bad(25) }
+    let cid = d.bytes_slice(bytes)?
+    if cid.len() != 37 || !std.bytes.starts_with(cid, b"\x00\x01\x71\x12\x20") { fail bad(26) }
+    cid[1..]
+}
+
+priv fn child_link(mut d: cbor.Decoder, bytes: [u8]) -> [u8] from { bytes } fails { cbor.Error } {
+    if d.peek_kind(bytes)? is .Null { d.null(bytes)?; return bytes[..0] }
+    cid_link(mut d, bytes)?
+}
+
+// Follow the search path in the signed MST, expanding byte-prefix-compressed
+// keys. An omitted subtree is not evidence of absence: its block must resolve.
+priv fn prove(car: [u8], root: [u8], path: [u8], expected: [u8]) fails { cbor.Error } {
+    let branch = Vec.new<u8>()
+    branch.push_bytes(root)
+    for _ in 0..64 {
+        let node = record(car, branch.view_of())?
+        let d = cbor.Decoder.new(node, cbor.Options.deterministic())?
+        if d.map(node)? != .Some(2) || !std.bytes.eq(d.str_slice(node)?, b"e") { fail bad(30) }
+        let .Some(n) = d.array(node)? else { fail bad(31) }
+        let prev = std.bytes.Bytes.new()
+        let key = std.bytes.Bytes.new()
+        let right: [u8] = []
+        let found = false
+        let use_left = true
+        for i in 0..n {
+            if d.map(node)? != .Some(4) || !std.bytes.eq(d.str_slice(node)?, b"k") { fail bad(32) }
+            let suffix = d.bytes_slice(node)?
+            if !std.bytes.eq(d.str_slice(node)?, b"p") { fail bad(33) }
+            let prefix = d.u64(node)?
+            if prefix > prev.len() || suffix.len() + prefix > 1024 { fail bad(34) }
+            key.clear()
+            key.push_bytes(prev.view_of()[..prefix])
+            key.push_bytes(suffix)
+            if i > 0 && !(std.bytes.cmp(prev.view_of(), key.view_of()) is .Less) { fail bad(35) }
+            if !std.bytes.eq(d.str_slice(node)?, b"t") { fail bad(36) }
+            let next = child_link(mut d, node)?
+            if !std.bytes.eq(d.str_slice(node)?, b"v") { fail bad(37) }
+            let cid = cid_link(mut d, node)?
+            match std.bytes.cmp(key.view_of(), path) {
+                .Equal => {
+                    if !std.bytes.eq(cid, expected) { fail bad(38) }
+                    found = true
+                },
+                .Less => { right = next; use_left = false },
+                .Greater => {}
+            }
+            std.mem.swap(mut prev, mut key)
+        }
+        if !std.bytes.eq(d.str_slice(node)?, b"l") { fail bad(39) }
+        let left = child_link(mut d, node)?
+        d.expect_end()?
+        if found { return }
+        let next = if use_left { left } else { right }
+        if next.is_empty() {
+            if expected.is_empty() { return }
+            fail bad(40)
+        }
+        branch = next.to_vec()
+    }
+    fail bad(41)
+}
+
+priv fn check_commit(commit: [u8], did: [u8], rev: [u8], key: [u8]) -> Vec<u8>
+    needs { Crypto } fails { cbor.Error } {
+    let d = cbor.Decoder.new(commit, cbor.Options.deterministic())?
+    if d.map(commit)? != .Some(6) || !std.bytes.eq(d.str_slice(commit)?, b"did") || !std.bytes.eq(d.str_slice(commit)?, did)
+        || !std.bytes.eq(d.str_slice(commit)?, b"rev") || !std.bytes.eq(d.str_slice(commit)?, rev) { fail bad(42) }
+    let end = d.at()
+    if !std.bytes.eq(d.str_slice(commit)?, b"sig") { fail bad(43) }
+    let sig = d.bytes_slice(commit)?
+    let start = d.at()
+    if !std.bytes.eq(d.str_slice(commit)?, b"data") { fail bad(44) }
+    let data = cid_link(mut d, commit)?
+    if !std.bytes.eq(d.str_slice(commit)?, b"prev") { fail bad(45) }
+    d.null(commit)?
+    if !std.bytes.eq(d.str_slice(commit)?, b"version") || d.u64(commit)? != 3 { fail bad(46) }
+    d.expect_end()?
+    let unsigned = std.bytes.Bytes.new()
+    unsigned.push_byte(0xa5)
+    unsigned.push_bytes(commit[1..end])
+    unsigned.push_bytes(commit[start..])
+    if !signed(key, unsigned.view_of(), sig) { fail bad(47) }
+    let result: Vec<u8> = []
+    result.push_bytes(data)
+    result
+}
+
+fn Verifier.verify(mut v: Verifier, frame: [u8])
+    needs { http.Client, Crypto, std.sys.Clock } fails { cbor.Error } {
+    let d = cbor.Doc.new()
+    d.parse_into(frame, cbor.Options { allow_trailing: true, allow_indefinite: false })?
+    let kind = text_field(d, d.root(), frame, "t")?.to_vec()
+    let body = frame[d.consumed_bytes()..]
+    d.parse_into(body, cbor.Options.deterministic())?
+    let id = d.root()
+    if std.bytes.eq(kind.view_of(), b"#account") || std.bytes.eq(kind.view_of(), b"#identity") {
+        let did = std.bytes.to_str(text_field(d, id, body, "did")?) ?? fail bad(48)
+        if v.heads.lookup(did) is .Some(h) {
+            h.expires = 0
+            v.heads.insert(did, h)
+        }
+        return
+    }
+    if !std.bytes.eq(kind.view_of(), b"#commit") { fail bad(49) }
+    let repo = text_field(d, id, body, "repo")?
+    let did = std.bytes.to_str(repo) ?? fail bad(50)
+    let rev = text_field(d, id, body, "rev")?
+    let revision = std.bytes.to_str(rev) ?? fail bad(51)
+    let head = v.heads.lookup(did) ?? Head {}
+    if !head.rev.is_empty() {
+        if revision <= head.rev || !std.bytes.eq(link(d, id, body, "prevData")?, head.root.view_of())
+            || !std.bytes.eq(text_field(d, id, body, "since")?, std.bytes.of_str(head.rev).view_of()) { fail bad(52) }
+    } else if v.heads.len() >= 1000000 { fail bad(53) }
+    let .Some(field) = d.get_text(id, body, "blocks") else { fail bad(54) }
+    let .Some(car) = d.as_bytes(field, body) else { fail bad(55) }
+    let at: u64 = 0
+    let header = section(car, mut at)?
+    let h = cbor.Decoder.new(header, cbor.Options.deterministic())?
+    if h.map(header)? != .Some(2) || !std.bytes.eq(h.str_slice(header)?, b"roots") || h.array(header)? != .Some(1) { fail bad(56) }
+    let root = cid_link(mut h, header)?
+    if !std.bytes.eq(root, link(d, id, body, "commit")?) { fail bad(57) }
+    let now = std.sys.Clock.now()
+    if now >= head.expires {
+        head.key = signing_key(did, v.port)?
+        head.expires = now + 300000000000
+    }
+    // Converter.convert already checked every block CID in this same frame.
+    head.root = check_commit(record(car, root)?, repo, rev, head.key.view_of())?
+    let .Some(ops) = d.get_text(id, body, "ops") else { fail bad(58) }
+    let iter = d.array_iter(ops)
+    let paths = Set.new<str>()
+    while iter.next(d) is .Some(op) {
+        let path = text_field(d, op, body, "path")?
+        if !paths.insert(std.bytes.to_str(path) ?? fail bad(59)) { fail bad(60) }
+        if std.bytes.eq(text_field(d, op, body, "action")?, b"delete") {
+            prove(car, head.root.view_of(), path, b"")?
+        } else {
+            prove(car, head.root.view_of(), path, link(d, op, body, "cid")?)?
+        }
+    }
+    head.rev = revision
+    v.heads.insert(did, head)
+}

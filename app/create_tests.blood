@@ -1,0 +1,50 @@
+namespace sieve
+
+// This synthetic CAR is deliberately opaque; the router only reads its length.
+priv fn fixture() -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    let link = b"\xd8\x2a\x58\x25\x00\x01\x71\x12\x200123456789abcdef0123456789abcdef"
+    data.push_bytes(b"\xa2\x61t\x67#commit\x62op\x01\xac\x63ops\x81\xa3\x63cid")
+    data.push_bytes(link)
+    data.push_bytes(b"\x64path\x74app.bsky.feed.post/x\x66action\x66create\x63rev\x61a")
+    data.push_bytes(b"\x63seq\x1b\x00\x00\x00\x01\x00\x00\x00\x04\x64repo\x61b\x64time\x61c")
+    data.push_bytes(b"\x65blobs\x80\x65since\x61d\x66blocks\x59\x01\x00")
+    for _ in 0..256 { data.push_byte(42) }
+    data.push_bytes(b"\x66commit")
+    data.push_bytes(link)
+    data.push_bytes(b"\x66rebase\xf4\x66tooBig\xf4\x68prevData")
+    data.push_bytes(link)
+    data
+}
+
+test "specialized routing needs the complete frame and nothing after it" {
+    let data = fixture()
+    let prefix = b"app.bsky.feed.post/"
+    for n in 0..data.len() {
+        assert single_create(data.view_of()[0..n], prefix).is_none()
+    }
+    assert single_create(data.view_of(), prefix) is .Some(hit) && hit.keep && hit.seq == 4294967300
+    data.push_byte(0)
+    assert single_create(data.view_of(), prefix).is_none()
+}
+
+test "every accepted single-byte mutation agrees with the general decoder" {
+    let raw = fixture()
+    let data = std.bytes.Bytes.into_vec(move raw)
+    let prefix = b"app.bsky.feed.post/"
+    let doc = cbor.Doc.new()
+    let checked: u64 = 0
+    for i in 0..data.len() {
+        let old = data.view_of()[i]
+        for next in 0..256 {
+            data[i] = next.to_u8()
+            if single_create(data.view_of(), prefix) is .Some(hit) {
+                let other = general(mut doc, data.view_of(), prefix)?
+                assert hit.keep == other.keep && hit.seq == other.seq && other.commit
+                checked += 1
+            }
+        }
+        data[i] = old
+    }
+    assert checked >= 256 * 256
+}

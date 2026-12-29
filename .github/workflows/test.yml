@@ -1,0 +1,33 @@
+name: Linux tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 libssl-dev zstd
+          make toolchain dictionary
+      - name: Install test clients
+        run: |
+          npm ci --ignore-scripts
+          npm --prefix server ci --ignore-scripts
+      - name: Build and test
+        env:
+          BLOOD_CC: clang-18
+        run: make test
+      - name: Check published server measurements
+        run: node server/summary.mjs benchmarks/comparison-*.json benchmarks/shared*.json

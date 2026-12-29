@@ -1,0 +1,74 @@
+// Use the actual Jetstream simulator to create signed Sync 1.1 chains offline.
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+
+	"github.com/bluesky-social/jetstream/internal/simulator/fanout"
+	sim "github.com/bluesky-social/jetstream/internal/simulator/http"
+	"github.com/bluesky-social/jetstream/internal/simulator/world"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func main() {
+	dir := os.Args[1]
+	n, err := strconv.Atoi(os.Args[2])
+	must(err)
+	ctx := context.Background()
+	cfg := world.DefaultConfig()
+	cfg.DataDir = filepath.Join(dir, "sim")
+	cfg.Accounts, cfg.PDSHosts = 64, 1
+	cfg.InitialRecords, cfg.InitialRecordsMax = 2, 2
+	w, err := world.New(ctx, cfg)
+	must(err)
+	defer w.Close()
+	_, err = w.EnsureSeed()
+	must(err)
+	must(w.Bootstrap(ctx, slog.Default()))
+	must(w.AttachRuntime(rand.New(rand.NewPCG(3, 7)), fanout.New(1024)))
+	handler := sim.NewHandler(w, "http://127.0.0.1:1")
+	for i := range cfg.Accounts {
+		account, err := w.LoadAccount(i)
+		must(err)
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, httptest.NewRequest("GET", "/"+string(account.DID), nil))
+		if r.Code != 200 {
+			panic(r.Code)
+		}
+		must(os.WriteFile(filepath.Join(dir, string(account.DID)), r.Body.Bytes(), 0600))
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "signed.frames"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(err)
+	for i := range n {
+		frame, _, err := w.GenerateRecordOpForTest(ctx, i%cfg.Accounts, "create", "app.bsky.feed.post", fmt.Sprintf("bs%08d", i))
+		must(err)
+		must(binary.Write(f, binary.BigEndian, uint32(len(frame))))
+		_, err = f.Write(frame)
+		must(err)
+	}
+	must(f.Close())
+	// Keep the create-only benchmark byte stream separate from mutation tests.
+	g, err := os.OpenFile(filepath.Join(dir, "mutations.frames"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	must(err)
+	for _, action := range []string{"update", "delete"} {
+		frame, _, err := w.GenerateRecordOpForTest(ctx, 0, action, "app.bsky.feed.post", "bs00000000")
+		must(err)
+		must(binary.Write(g, binary.BigEndian, uint32(len(frame))))
+		_, err = g.Write(frame)
+		must(err)
+	}
+	must(g.Close())
+}

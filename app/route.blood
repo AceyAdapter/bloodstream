@@ -1,0 +1,65 @@
+namespace sieve
+
+@derive(Copy)
+struct Decision {
+    keep: bool
+    seq: u64 = 0
+    commit: bool = true
+    specialized: bool = false
+}
+
+fn route(mut doc: cbor.Doc, data: [u8], prefix: [u8], full: bool) -> Decision fails { cbor.Error } {
+    if !full {
+        if single_create(data, prefix) is .Some(result) { return result }
+    }
+    general(mut doc, data, prefix)?
+}
+
+// Match whole collections including the slash; a record key must follow it.
+fn wanted(path: [u8], prefix: [u8]) -> bool {
+    path.len() > prefix.len() && std.bytes.starts_with(path, prefix)
+}
+
+// A generic, reusable CBOR document handles every other layout. Preserve
+// lifecycle, sync, info, error and future message types for the consumer.
+fn general(mut doc: cbor.Doc, data: [u8], prefix: [u8]) -> Decision fails { cbor.Error } {
+    doc.parse_into(data, cbor.Options { allow_indefinite: false, allow_trailing: true })?
+    let start = doc.consumed_bytes()
+    let root = doc.root()
+    let .Some(op) = doc.get_text(root, data, "op") else { fail bad(0) }
+    let .Some(code) = doc.as_i64(op) else { fail bad(0) }
+    let commit = false
+    if code == 1 {
+        let .Some(t) = doc.get_text(root, data, "t") else { fail bad(0) }
+        let .Some(name) = doc.as_str_bytes(t, data) else { fail bad(0) }
+        commit = std.bytes.eq(name, b"#commit")
+    } else if code != -1 { fail bad(0) }
+
+    let body = data[start..]
+    doc.parse_into(body, cbor.Options { allow_indefinite: false })?
+    let id = doc.root()
+    if !(doc.kind(id) is .Map) { fail bad(start) }
+    let seq: u64 = 0
+    if doc.get_text(id, body, "seq") is .Some(s) {
+        let .Some(n) = doc.as_u64(s) else { fail bad(start) }
+        seq = n
+    } else if commit { fail bad(start) }
+    if !commit { return Decision { keep: true, commit: false, seq } }
+
+    let keep = false
+    if doc.get_text(id, body, "tooBig") is .Some(flag) {
+        let .Some(big) = doc.as_bool(flag) else { fail bad(start) }
+        keep = big
+    }
+    let .Some(ops) = doc.get_text(id, body, "ops") else { fail bad(start) }
+    if !(doc.kind(ops) is .Array) || doc.len(ops) > 200 { fail bad(start) }
+    let iter = doc.array_iter(ops)
+    while iter.next(doc) is .Some(item) {
+        let .Some(key) = doc.get_text(item, body, "path") else { fail bad(start) }
+        let .Some(path) = doc.as_str_bytes(key, body) else { fail bad(start) }
+        if wanted(path, prefix) { keep = true }
+    }
+    Decision { keep, seq }
+}
+
+priv fn bad(at: u64) -> cbor.Error { cbor.Error { at, fault: .WrongState } }

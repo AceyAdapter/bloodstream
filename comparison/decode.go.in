@@ -1,0 +1,6 @@
+package streaming
+
+// DecodeCapturedFrame exposes the binary subscribeRepos decoder without dialing a relay.
+func DecodeCapturedFrame(data []byte) (Event, error) {
+	return decodeFrame(data)
+}

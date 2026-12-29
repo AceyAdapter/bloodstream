@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+# Build a private copy so that the Go module cache remains unmodified.
+src=.cache/src
+mkdir -p "$src"
+./go-local mod vendor -o "$src/vendor"
+cp go.mod go.sum *.go "$src/"
+cp decode.go.in "$src/vendor/github.com/jcalabro/atmos/streaming/capture.go"
+if ! result=$(./go-local test -C "$src" -trimpath -buildvcs=false -mod=vendor .); then
+    echo "$result" >&2
+    exit 1
+fi
+./go-local build -C "$src" -trimpath -buildvcs=false -mod=vendor -o ../jetstream-replay .

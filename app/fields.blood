@@ -1,0 +1,46 @@
+namespace sieve
+
+fn valid_rev(rev: [u8]) -> bool {
+    if rev.len() != 13 || rev[0] > 'j' { return false }
+    for c in rev {
+        if !(c >= '2' && c <= '7') && !(c >= 'a' && c <= 'z') { return false }
+    }
+    true
+}
+
+priv fn letter(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// Follow the NSID grammar, with Jetstream segment's 255-byte field limit.
+fn valid_collection(name: [u8]) -> bool {
+    if name.len() < 5 || name.len() > 255 || !letter(name[0]) { return false }
+    let start: u64 = 0
+    let dots: u64 = 0
+    let hyphen = false
+    for i in 0..name.len() {
+        let c = name[i]
+        if c == '.' {
+            if i == start || name[i - 1] == '-' { return false }
+            start = i + 1
+            dots += 1
+            hyphen = false
+        } else if i - start >= 63 {
+            return false
+        } else if c == '-' {
+            if i == start { return false }
+            hyphen = true
+        } else if !letter(c) && !(c >= '0' && c <= '9') {
+            return false
+        }
+    }
+    dots >= 2 && start < name.len() && letter(name[start]) && !hyphen
+}
+
+fn valid_key(key: [u8]) -> bool {
+    if key.len() == 0 || key.len() > 255 || std.bytes.eq(key, b".") || std.bytes.eq(key, b"..") { return false }
+    for c in key {
+        if !letter(c) && !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != '_' && c != '~' && c != ':' { return false }
+    }
+    true
+}

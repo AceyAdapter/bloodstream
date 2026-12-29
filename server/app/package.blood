@@ -1,0 +1,8 @@
+Package {
+    name: "fanout"
+    src: "."
+    entry: "fanout.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["poll", "flock"]
+    } }
+}

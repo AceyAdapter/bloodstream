@@ -1,0 +1,73 @@
+namespace relay
+
+priv const RELAY: str = "wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos"
+
+priv fn receive(mut socket: http.WsConn, limit: u64) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, http.WsConnError } {
+    let frame = std.bytes.Bytes.with_capacity(16384)
+    let count: u64 = 0
+    while limit == 0 || count < limit {
+        let .Some(event) = socket.next_event(std.sys.Clock.now() + 30000000000)? else {
+            std.sys.Stdio.eprintln("relay idle timeout")
+            return 1
+        }
+        match event {
+            .Message(.Binary(bytes)) => {
+                frame.clear()
+                frame.push_u32_be(bytes.len().to_u32())
+                frame.push_bytes(bytes.view_of())
+                std.sys.Stdio.write_out(frame.view_of())?
+                count += 1
+            },
+            .Closed(reason) => {
+                std.sys.Stdio.eprintln("relay closed: $reason")
+                return 1
+            },
+            .Message(.Text(_)) => {
+                std.sys.Stdio.eprintln("expected a binary firehose message")
+                return 1
+            },
+            _ => (),
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup } {
+        let args = std.os.args()
+        let local = args.len() == 2 && args[0] == "--local"
+        if args.len() > 2 || std.sys.Stdio.is_tty(1) {
+            std.sys.Stdio.eprintln("usage: relay [count, 0 for live] [relay_seq] | sieve events; or relay --local PORT")
+            return 2
+        }
+        let count: u64 = if args.is_empty() || local { 0 } else { std.num.parse_u64(args[0]) ?? return 2 }
+        let url = RELAY
+        if local {
+            let port = std.num.parse_u64(args[1]) ?? return 2
+            if port == 0 || port > 65535 { return 2 }
+            url = "ws://127.0.0.1:$port/xrpc/com.atproto.sync.subscribeRepos"
+        } else if args.len() == 2 {
+            let seq = std.num.parse_u64(args[1]) ?? return 2
+            url.push("?cursor=$seq")
+        }
+        let config = http.WsDialConfig { allow_insecure: local, allow_private_ips: local,
+            client: http.WsClientConfig { max_frame_bytes: 4194304 } }
+        try {
+            let socket = http.WsConn.connect(url, [], .None, config)?
+            defer socket.close(http.WsClose.normal(), 500)
+            receive(mut socket, count)?
+        } catch {
+            http.WsConnError.Protocol(reason) => {
+                std.sys.Stdio.eprintln("WebSocket: $reason")
+                1
+            },
+            http.WsConnError.Transport(reason) => {
+                std.sys.Stdio.eprintln("relay connection: $reason")
+                1
+            },
+            _ => ?
+        }
+    }
+}

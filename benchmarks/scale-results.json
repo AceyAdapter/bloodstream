@@ -1,0 +1,24 @@
+{
+  "clients": 2048,
+  "commits": 500,
+  "server_cpus": "8,10,12,14",
+  "tick_hz": 100,
+  "node": "v24.19.0",
+  "input_sha256": "4e0088a26dc004a6178b308eeb9c2520485f5b8ba2e572fe30f3ac5c957cf89c",
+  "runs": [
+    {
+      "name": "bloodstream",
+      "deliveries": 1024000,
+      "bytes": 584562688,
+      "seconds": 1.170428684,
+      "deliveries_s": 874893,
+      "cpu_seconds": 0.83,
+      "avg_cores": 0.71,
+      "initial_rss_kib": 18288,
+      "peak_rss_kib": 186860,
+      "p50_ms": 734.607,
+      "p95_ms": 1105.757,
+      "p99_ms": 1144.525
+    }
+  ]
+}

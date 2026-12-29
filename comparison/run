@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+bin=$dir/.cache/jetstream-replay
+for file in "$dir"/{build,go-local,go.mod,go.sum,decode.go.in,*.go}; do
+    if [[ ! -x "$bin" || "$file" -nt "$bin" ]]; then
+        "$dir/build"
+        break
+    fi
+done
+export GOMAXPROCS=${GOMAXPROCS:-1}
+exec "$bin" "$@"

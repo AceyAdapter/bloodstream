@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+cache=$PWD/.cache
+mkdir -p "$cache/tmp" "$cache/config"
+export GOPATH="$cache/gopath" GOCACHE="$cache/build" TMPDIR="$cache/tmp"
+export XDG_CONFIG_HOME="$cache/config" GOTOOLCHAIN=local GOWORK=off GOENV=off
+if [[ ! -x "$cache/go/bin/go" ]]; then
+    if command -v go >/dev/null && [[ $(go env GOVERSION) == go1.27.5 ]]; then
+        exec go "$@"
+    fi
+    [[ $(uname -sm) == 'Linux x86_64' ]] || { echo "Install Go 1.27.5" >&2; exit 1; }
+    archive=$cache/go1.27.5.linux-amd64.tar.gz
+    sha=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+    curl --retry 2 -fsSL "https://go.dev/dl/${archive##*/}" -o "$archive"
+    echo "$sha  $archive" | sha256sum -c - >&2
+    tar -C "$cache" -xzf "$archive"
+fi
+exec "$cache/go/bin/go" "$@"

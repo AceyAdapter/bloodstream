@@ -1,0 +1,178 @@
+namespace sieve
+
+// Convert a frame atomically. Only publish the scratch buffer after every
+// selected operation has resolved to the record referenced by its own CID.
+struct Converter {
+    doc: cbor.Doc
+    out: std.bytes.Bytes
+    prefix: Vec<u8>
+    legacy: bool
+    seq: u64 = 0
+}
+
+fn Converter.new(collection: str, legacy: bool) -> Converter {
+    let prefix = std.bytes.of_str(collection)
+    if !prefix.is_empty() { prefix.push(47) }
+    Converter { doc: cbor.Doc.new(), out: std.bytes.Bytes.with_capacity(65536), prefix: move prefix, legacy }
+}
+
+fn Converter.convert(mut state: Converter, data: [u8]) fails { cbor.Error } {
+    if read_create(data) is .Some(item) {
+        let path = item.path.bytes(data)
+        state.seq += 1
+        if !state.prefix.is_empty() && !wanted(path, state.prefix.view_of()) { return }
+        if !valid_rev(item.rev.bytes(data)) { fail bad(0) }
+        check_car(item.blocks.bytes(data))?
+        append_commit(mut state.out, state.legacy, state.seq, item.did.bytes(data), item.time.bytes(data),
+            item.rev.bytes(data), path, b"create", item.cid.bytes(data), item.blocks.bytes(data))?
+        return
+    }
+    convert_other(mut state.doc, data, state.prefix.view_of(), state.legacy, mut state.seq, mut state.out)?
+}
+
+priv fn text_field(doc: cbor.Doc, id: cbor.NodeId, data: [u8], key: str) -> [u8] from { doc, data } fails { cbor.Error } {
+    let .Some(field) = doc.get_text(id, data, key) else { fail bad(0) }
+    let .Some(value) = doc.as_str_bytes(field, data) else { fail bad(0) }
+    value
+}
+
+priv fn convert_other(mut doc: cbor.Doc, data: [u8], prefix: [u8], legacy: bool,
+    mut seq: u64, mut out: std.bytes.Bytes) fails { cbor.Error } {
+    doc.parse_into(data, cbor.Options { allow_indefinite: false, allow_trailing: true })?
+    let .Some(op) = doc.get_text(doc.root(), data, "op") else { fail bad(0) }
+    if doc.as_i64(op) != .Some(1) { fail bad(0) }
+    let tag = text_field(doc, doc.root(), data, "t")?
+    let kind = if std.bytes.eq(tag, b"#commit") { "commit" }
+        else if std.bytes.eq(tag, b"#identity") { "identity" }
+        else if std.bytes.eq(tag, b"#account") { "account" }
+        else if std.bytes.eq(tag, b"#sync") { "sync" }
+        else { fail bad(0) }
+    let body = data[doc.consumed_bytes()..]
+    doc.parse_into(body, cbor.Options { allow_indefinite: false })?
+    let id = doc.root()
+    let time = text_field(doc, id, body, "time")?
+    if kind != "commit" {
+        seq += 1
+        if kind == "sync" {
+            if !valid_rev(text_field(doc, id, body, "rev")?) { fail bad(0) }
+            if legacy { return }
+        }
+        let did = text_field(doc, id, body, "did")?
+        envelope(mut out, legacy, seq, did, time, kind)?
+        if !legacy {
+            out.push_str(",\"")
+            out.push_str(kind)
+            out.push_str("\":")
+        }
+        append_record(mut out, body)?
+        out.push_str(if legacy { "}\n" } else { "}}\n" })
+        return
+    }
+    if doc.get_text(id, body, "tooBig") is .Some(big) && doc.as_bool(big) != .Some(false) { fail bad(0) }
+    let did = text_field(doc, id, body, "repo")?
+    let rev = text_field(doc, id, body, "rev")?
+    if !valid_rev(rev) { fail bad(0) }
+    let .Some(ops) = doc.get_text(id, body, "ops") else { fail bad(0) }
+    if !(doc.kind(ops) is .Array) || doc.len(ops) > 200 { fail bad(0) }
+    let .Some(blocks) = doc.get_text(id, body, "blocks") else { fail bad(0) }
+    let .Some(car) = doc.as_bytes(blocks, body) else { fail bad(0) }
+    let checked = false
+    if prefix.is_empty() {
+        check_car(car)?
+        checked = true
+    }
+    let iter = doc.array_iter(ops)
+    let start = out.len()
+    while iter.next(doc) is .Some(item) {
+        let path = text_field(doc, item, body, "path")?
+        seq += 1
+        if !prefix.is_empty() && !wanted(path, prefix) { continue }
+        if !checked {
+            check_car(car)?
+            checked = true
+        }
+        let action = text_field(doc, item, body, "action")?
+        let .Some(link) = doc.get_text(item, body, "cid") else { fail bad(0) }
+        if std.bytes.eq(action, b"delete") {
+            if !doc.is_null(link) { fail bad(0) }
+            append_commit(mut out, legacy, seq, did, time, rev, path, action, b"", car)?
+        } else {
+            if !std.bytes.eq(action, b"create") && !std.bytes.eq(action, b"update") { fail bad(0) }
+            if doc.tag_number(link) != .Some(42) { fail bad(0) }
+            let .Some(child) = doc.tag_child(link) else { fail bad(0) }
+            let .Some(bytes) = doc.as_bytes(child, body) else { fail bad(0) }
+            if bytes.len() != 37 || bytes[0] != 0 { fail bad(0) }
+            append_commit(mut out, legacy, seq, did, time, rev, path, action, bytes[1..], car)?
+        }
+        if out.len() - start > 16777216 { fail bad(0) }
+    }
+}
+
+// The upstream relay timestamp makes offline replay deterministic. The output
+// sequence counts events locally; multiple records may share a relay sequence.
+priv fn envelope(mut out: std.bytes.Bytes, legacy: bool, seq: u64, did: [u8], time: [u8],
+    kind: str) fails { cbor.Error } {
+    if did.len() > 65535 { fail bad(0) }
+    let timestamp = try { std.time.parse_rfc3339(std.bytes.to_str(time)?)? }
+        catch { std.Malformed { .. } => fail bad(0) }
+    if legacy {
+        out.push_str("{\"did\":")
+        append_string(mut out, did)
+        out.push_str(",\"time_us\":")
+        out.push_i64(timestamp.ns / 1000)
+        out.push_str(",\"cursor\":")
+        out.push_u64(seq)
+        out.push_str(",\"kind\":\"")
+        out.push_str(kind)
+        out.push_str("\",\"")
+        out.push_str(kind)
+        out.push_str("\":")
+    } else {
+        out.push_str("{\"$$type\":\"message\",\"payload\":{\"$$type\":\"network.bsky.jetstream.subscribeEvents#")
+        out.push_str(kind)
+        out.push_str("\",\"did\":")
+        append_string(mut out, did)
+        out.push_str(",\"seq\":")
+        out.push_u64(seq)
+        out.push_str(",\"time\":")
+        let utc = std.time.format_rfc3339(timestamp)
+        let micros = (timestamp.ns / 1000) % 1000000
+        if micros < 0 { fail bad(0) }
+        let fraction = std.text.show(1000000 + micros.to_u64())
+        append_time(mut out, utc, fraction)
+        out.push_str(",\"witnessedAt\":")
+        append_time(mut out, utc, fraction)
+    }
+}
+
+priv fn append_time(mut out: std.bytes.Bytes, utc: str, fraction: str) {
+    out.push_byte('"')
+    out.push_str(utc[0..19])
+    out.push_byte('.')
+    out.push_str(fraction[1..])
+    out.push_str("Z\"")
+}
+
+priv fn append_commit(mut out: std.bytes.Bytes, legacy: bool, seq: u64, did: [u8], time: [u8],
+    rev: [u8], path: [u8], action: [u8], cid: [u8], car: [u8]) fails { cbor.Error } {
+    let slash: u64 = 0
+    while slash < path.len() && path[slash] != 47 { slash += 1 }
+    if slash == 0 || slash + 1 >= path.len() { fail bad(0) }
+    if !valid_collection(path[0..slash]) || !valid_key(path[slash + 1..]) { fail bad(0) }
+    envelope(mut out, legacy, seq, did, time, "commit")?
+    out.push_str(if legacy { "{\"rev\":" } else { ",\"rev\":" })
+    append_string(mut out, rev)
+    out.push_str(",\"operation\":")
+    append_string(mut out, action)
+    out.push_str(",\"collection\":")
+    append_string(mut out, path[0..slash])
+    out.push_str(",\"rkey\":")
+    append_string(mut out, path[slash + 1..])
+    if !cid.is_empty() {
+        out.push_str(",\"cid\":\"")
+        append_cid(mut out, cid)
+        out.push_str("\",\"record\":")
+        append_record(mut out, record(car, cid)?)?
+    }
+    out.push_str("}}\n")
+}

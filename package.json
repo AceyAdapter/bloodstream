@@ -1,0 +1,18 @@
+{
+  "name": "bloodstream",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.2"
+  },
+  "scripts": {
+    "test": "node --test test.mjs events.test.mjs",
+    "bench": "node bench.mjs"
+  },
+  "devDependencies": {
+    "@atproto/lex-cbor": "0.1.13",
+    "@atproto/lex-json": "0.2.1",
+    "@ipld/car": "6.2.1",
+    "multiformats": "13.4.2"
+  }
+}

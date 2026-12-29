@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -eu
+opts=()
+if [[ ${1:-} == --legacy ]]; then opts+=(--legacy); shift; fi
+if (( $# > 1 )); then exit 2; fi
+exec "$(dirname "$0")/target/bloodstream" serve "${opts[@]}" --port "${1:-6008}"

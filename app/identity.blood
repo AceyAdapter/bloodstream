@@ -1,0 +1,98 @@
+namespace sieve
+
+// Keep curve and signature operations in the system's audited crypto library.
+// Blood handles the AT Protocol multikey and compact signature wire formats.
+@derive(Copy)
+@repr(transparent)
+struct PublicKey { priv raw: u64 }
+
+extern service Crypto {
+    fn create(nid: i32) -> Option<PublicKey> = "EC_KEY_new_by_curve_name"
+    fn free(key: PublicKey) = "EC_KEY_free"
+    fn import_point(key: PublicKey, point: [u8], ctx: u64) -> i32 = "EC_KEY_oct2key"
+    fn check(key: PublicKey) -> i32 = "EC_KEY_check_key"
+    fn verify(kind: i32, @ptr hash: [u8], hash_len: i32, @ptr sig: [u8], n: i32, key: PublicKey) -> i32 = "ECDSA_verify"
+}
+
+priv fn multikey(text: str) -> Vec<u8> fails { cbor.Error } {
+    let chars = std.bytes.of_str(text)
+    if chars.len() < 2 || chars.len() > 52 || chars[0] != 'z' || chars[1] == '1' { fail bad(1) }
+    let alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+    let raw = Vec.zeroed_u8(35)
+    for i in 1..chars.len() {
+        let carry = std.bytes.find_byte(alphabet, 0, 58, chars[i])
+        if carry == 58 { fail bad(2) }
+        for j in 0..35 {
+            let k = 34 - j
+            carry += raw[k].to_u64() * 58
+            raw[k] = (carry & 255).to_u8()
+            carry >>= 8
+        }
+        if carry != 0 { fail bad(3) }
+    }
+    if (raw[0] != 0xe7 && raw[0] != 0x80) || raw[1] != if raw[0] == 0xe7 { 1 } else { 0x24 }
+        || (raw[2] != 2 && raw[2] != 3) { fail bad(4) }
+    raw
+}
+
+priv fn value(node: std.json.DocNode, name: str) -> str {
+    let .Some(child) = node.get(name) else { return "" }
+    child.as_str() ?? ""
+}
+
+fn signing_key(did: str, port: u64) -> Vec<u8> needs { http.Client } fails { cbor.Error } {
+    if !did.starts_with("did:plc:") || did.len() != 32 { fail bad(10) }
+    for c in std.bytes.of_str(did).view_of()[8..] {
+        if !(c >= 'a' && c <= 'z') && !(c >= '2' && c <= '7') { fail bad(10) }
+    }
+    let url = if port == 0 { "https://plc.directory/$did" } else { "http://127.0.0.1:$port/$did" }
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 5000 }).with_max_response_bytes(65536)
+    let resp = http.Client.execute(req) ?? fail bad(11)
+    if resp.status != 200 { fail bad(12) }
+    let doc = std.json.Doc.new()
+    doc.parse_bytes_into(resp.body.view_of()) ?? fail bad(13)
+    if value(doc.root(), "id") != did { fail bad(14) }
+    let .Some(methods) = doc.root().get("verificationMethod") else { fail bad(15) }
+    let found = ""
+    for i in 0..methods.len() {
+        let .Some(m) = methods.at(i) else { fail bad(16) }
+        let id = value(m, "id")
+        if id == "${did}#atproto" || id == "#atproto" {
+            if !found.is_empty() || value(m, "controller") != did || value(m, "type") != "Multikey" { fail bad(17) }
+            found = value(m, "publicKeyMultibase")
+            if found.is_empty() { fail bad(18) }
+        }
+    }
+    multikey(found)?
+}
+
+priv fn der_integer(mut buf: std.bytes.Bytes, v: [u8]) {
+    let at: u64 = 0
+    while at + 1 < v.len() && v[at] == 0 { at += 1 }
+    buf.push_byte(2)
+    buf.push_byte((v.len() - at).to_u8() + (v[at] >> 7))
+    if v[at] >= 128 { buf.push_byte(0) }
+    buf.push_bytes(v[at..])
+}
+
+fn signed(key: [u8], message: [u8], sig: [u8]) -> bool needs { Crypto } {
+    if sig.len() != 64 || key.len() != 35 { return false }
+    let k256 = key[0] == 0xe7
+    let half = if k256 {
+        b"\x7f\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x5d\x57\x6e\x73\x57\xa4\x50\x1d\xdf\xe9\x2f\x46\x68\x1b\x20\xa0"
+    } else {
+        b"\x7f\xff\xff\xff\x80\x00\x00\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xde\x73\x7d\x56\xd3\x8b\xcf\x42\x79\xdc\xe5\x61\x7e\x31\x92\xa8"
+    }
+    if std.bytes.cmp(sig[32..], half) is .Greater { return false }
+    let .Some(ec) = Crypto.create(if k256 { 714 } else { 415 }) else { return false }
+    defer Crypto.free(ec)
+    if Crypto.import_point(ec, key[2..], 0) != 1 || Crypto.check(ec) != 1 { return false }
+    let pair = std.bytes.Bytes.with_capacity(70)
+    der_integer(mut pair, sig[..32])
+    der_integer(mut pair, sig[32..])
+    let der = std.bytes.Bytes.with_capacity(72)
+    der.push_byte(48)
+    der.push_byte(pair.len().to_u8())
+    der.push_bytes(pair.view_of())
+    Crypto.verify(0, std.crypto.sha256(message), 32, der.view_of(), der.len().to_i32(), ec) == 1
+}

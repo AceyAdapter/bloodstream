@@ -1,0 +1,119 @@
+namespace sieve
+
+// Match Jetstream's record decoder: the root map counts as the first level.
+priv const DAG_MAX_DEPTH: u64 = 128
+
+// The caller supplies valid UTF-8, as guaranteed by cbor.Decoder for text.
+@inline
+fn append_string(mut out: std.bytes.Bytes, text: [u8]) {
+    std.json.push_str_bytes(mut out, text)
+}
+
+// Raw binary CIDv1, without DAG-CBOR's leading zero. No JSON quotes.
+fn append_cid(mut out: std.bytes.Bytes, cid: [u8]) {
+    out.push_byte('b')
+    let start = out.len()
+    let end = start + std.enc.base32_encoded_len(cid.len(), .StandardNoPad)
+    out.resize(end, 0)
+    let dst = out.slice_mut(start, end)
+    let _ = std.enc.base32_encode_into(cid, .StandardNoPad, mut dst)
+    // RFC 4648 emits A-Z and 2-7. Setting bit 5 leaves the digits unchanged.
+    for i in 0..dst.len() { dst[i] |= 0x20 }
+}
+
+priv fn append_dag_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_bytes(b"{\"$bytes\":\"")
+    let start = out.len()
+    let end = start + std.enc.base64_encoded_len(bytes.len(), .StandardNoPad)
+    out.resize(end, 0)
+    let dst = out.slice_mut(start, end)
+    let _ = std.enc.base64_encode_into(bytes, .StandardNoPad, mut dst)
+    out.push_bytes(b"\"}")
+}
+
+// Decoder.next checks primitive canonical encodings, sizes and UTF-8. Track
+// container depth and canonical string-key order here during the same pass.
+priv fn append_dag_value(
+    mut out: std.bytes.Bytes, mut d: cbor.Decoder, data: [u8], depth: u64,
+) fails { cbor.Error } {
+    let at = d.at()
+    if depth >= DAG_MAX_DEPTH {
+        fail cbor.Error { at, fault: .DepthLimit { max: DAG_MAX_DEPTH } }
+    }
+    let event = d.next(data)?
+    if depth == 0 && !(event is .Map) {
+        fail cbor.Error { at, fault: .UnexpectedType { expected: .Map, got: event.kind() } }
+    }
+    match event {
+        .Map { len: .Some(count) } => {
+            out.push_byte('{')
+            let prev: [u8] = []
+            for i in 0..count {
+                let key_at = d.at()
+                let key = d.str_slice(data)?
+                if i != 0 {
+                    // Canonical text headers sort by byte length, then payload.
+                    let order = if prev.len() == key.len() { std.bytes.cmp(prev, key) }
+                        else { prev.len().cmp(key.len()) }
+                    match order {
+                        .Equal => fail cbor.Error { at: key_at, fault: .DuplicateMapKey },
+                        .Greater => fail cbor.Error { at: key_at, fault: .UnsortedMapKeys },
+                        .Less => {},
+                    }
+                    out.push_byte(',')
+                }
+                prev = key
+                append_string(mut out, key)
+                out.push_byte(':')
+                append_dag_value(mut out, mut d, data, depth + 1)?
+            }
+            out.push_byte('}')
+        },
+        .Array { len: .Some(count) } => {
+            out.push_byte('[')
+            for i in 0..count {
+                if i != 0 { out.push_byte(',') }
+                append_dag_value(mut out, mut d, data, depth + 1)?
+            }
+            out.push_byte(']')
+        },
+        .Text { start, len } => append_string(mut out, data[start..start + len]),
+        .Bytes { start, len } => append_dag_bytes(mut out, data[start..start + len]),
+        .Tag { tag: 42 } => {
+            let link = d.bytes_slice(data)?
+            // AT Protocol: zero prefix, CIDv1, raw or DAG-CBOR, SHA-256/32.
+            if link.len() != 37 || link[0] != 0 || link[1] != 1
+                || (link[2] != 0x55 && link[2] != 0x71) || link[3] != 0x12 || link[4] != 32 {
+                fail cbor.Error { at, fault: .WrongState }
+            }
+            out.push_bytes(b"{\"$link\":\"")
+            append_cid(mut out, link[1..])
+            out.push_bytes(b"\"}")
+        },
+        .Unsigned { value } | .Negative { value } => {
+            if value > 0x7fff_ffff_ffff_ffff {
+                fail cbor.Error { at, fault: .IntegerOverflow }
+            }
+            // CBOR major 1 represents -1 - value, including i64.MIN.
+            if event is .Negative {
+                out.push_byte('-')
+                out.push_u64(value + 1)
+            } else { out.push_u64(value) }
+        },
+        .Bool { value } => {
+            if value { out.push_bytes(b"true") } else { out.push_bytes(b"false") }
+        },
+        .Null => out.push_bytes(b"null"),
+        .Break => fail cbor.Error { at, fault: .UnexpectedBreak },
+        _ => fail cbor.Error { at, fault: .WrongState },
+    }
+}
+
+// Append one complete record, retaining the caller's prefix on any error.
+fn append_record(mut out: std.bytes.Bytes, data: [u8]) fails { cbor.Error } {
+    let d = cbor.Decoder.new(data, cbor.Options.deterministic())?
+    let start = out.len()
+    errdefer out.truncate(start)
+    append_dag_value(mut out, mut d, data, 0)?
+    d.expect_end()?
+}

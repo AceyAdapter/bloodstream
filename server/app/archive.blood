@@ -1,0 +1,143 @@
+namespace fanout
+
+// One writer. Positions are one-based and inclusive. The disk log is authoritative;
+// the in-memory offsets are rebuilt after restart. Never reuse a committed position.
+struct Archive {
+    enabled: bool = false
+    offsets: Vec<u64> = []
+    end: u64 = 0
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn invalid() -> std.os.Errno { std.os.Errno { code: std.os.EINVAL } }
+
+// A file sync alone does not persist a newly created directory entry.
+// Use the same directory descriptor for openat and sync, and finish both
+// before starting the listener. Repeat on reopen in case startup was interrupted.
+fn Archive.open(mut a: Archive, path: str) -> std.os.Fd
+    needs { std.os.Libc, Poll, std.sys.Stdio } fails { std.os.Errno } {
+    if !a.enabled { return std.os.open("/dev/null", std.os.O_RDWR, 0u32)? }
+    if path.ends_with("/") { fail invalid() }
+    let parent = std.path.parent(path) ?? fail invalid()
+    let name = std.path.file_name(path) ?? fail invalid()
+    let dir = std.os.DirFd.open_dir(if parent.is_empty() { "." } else { parent })?
+    defer dir.close_quiet()
+    let fd = dir.open_at_bytes(std.bytes.of_str(name).view_of(),
+        std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow(), 384u32)?
+    errdefer std.os.close_quiet(move fd)
+    if !(std.sys.stat_meta(fd.fstat()?).kind is .File) { fail invalid() }
+    a.recover(mut fd)?
+    dir.sync()?
+    move fd
+}
+
+priv fn read_at(fd: std.os.Fd, mut dest: [u8], at: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let pos: u64 = 0
+    while pos < dest.len() {
+        let n = fd.pread(mut dest[pos..], at + pos)?
+        if n == 0 { fail invalid() }
+        pos += n
+    }
+}
+
+// Each header contains a length, its complement and the sequence. A SHA-256
+// trailer covers the exact JSON bytes. Only a torn final append is recoverable.
+fn Archive.load(mut a: Archive, fd: std.os.Fd, at: u64, seq: u64) -> u64
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if a.end - at < 16 { return 0 }
+    let header = [0u8; 16]
+    read_at(fd, mut header, at)?
+    let n = std.bytes.load_u32_be(header, 0).to_u64()
+    if n == 0 || n > LINE_LIMIT || std.bytes.load_u32_be(header, 4).to_u64() + n != 4294967295
+        || std.bytes.load_u64_be(header, 8) != seq { fail invalid() }
+    if a.end - at < n + 48 { return 0 }
+    a.scratch.resize(n + 32, 0)
+    read_at(fd, mut a.scratch.slice_mut(0, n + 32), at + 16)?
+    let data = a.scratch.view_of()
+    if !std.bytes.eq(std.crypto.sha256(data[..n]), data[n..]) { fail invalid() }
+    n
+}
+
+fn Archive.recover(mut a: Archive, mut fd: std.os.Fd)
+    needs { std.os.Libc, Poll, std.sys.Stdio } fails { std.os.Errno } {
+    let _ = Poll.lock(fd.borrow().raw_fd(), 6)?
+    a.end = fd.lseek(0, 2)?
+    if a.end == 0 {
+        std.os.write_all(fd, b"BLDSTRM2")?
+        std.os.sync(fd)?
+        a.end = 8
+    }
+    let head = [0u8; 8]
+    read_at(fd, mut head, 0)?
+    if !std.bytes.eq(head, b"BLDSTRM2") { fail invalid() }
+    let at: u64 = 8
+    while at < a.end {
+        let n = a.load(fd, at, a.offsets.len() + 1)?
+        if n == 0 {
+            std.sys.Stdio.eprintln("archive: recovering incomplete tail at $at")
+            std.os.ftruncate(mut fd, at)?
+            let _ = fd.lseek(0, 2)?
+            std.os.sync(fd)?
+            a.end = at
+            break
+        }
+        a.offsets.push(at)
+        at += n + 48
+    }
+}
+
+// Archive mode takes the canonical v2 layout emitted by sieve. Require the
+// actual envelope sequence before any nested data; never edit a record field.
+fn Archive.append(mut a: Archive, fd: std.os.Fd, line: [u8], doc: std.json.Doc)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(payload) = doc.root().get("payload") else { fail invalid() }
+    let .Some(did) = payload.get("did") else { fail invalid() }
+    let .Some(tag) = payload.get("$$type") else { fail invalid() }
+    let .Some(old) = payload.get("seq") else { fail invalid() }
+    if !(old.as_u64() is .Some(_)) { fail invalid() }
+    let seq = a.offsets.len() + 1
+    let buf = std.mem.replace(mut a.scratch, std.bytes.Bytes.new())
+    buf.clear()
+    buf.push_str("{\"$$type\":\"message\",\"payload\":{\"$$type\":")
+    buf.push_bytes(tag.raw_bytes())
+    buf.push_str(",\"did\":")
+    buf.push_bytes(did.raw_bytes())
+    buf.push_str(",\"seq\":")
+    let skip = buf.len() + old.raw_bytes().len()
+    if skip >= line.len() || line[skip] != 44 || !std.bytes.eq(line[..buf.len()], buf.view_of())
+        || !std.bytes.eq(line[buf.len()..skip], old.raw_bytes()) { fail invalid() }
+    buf.push_u64(seq)
+    buf.push_bytes(line[skip..])
+    let n = buf.len()
+    if n > LINE_LIMIT { fail invalid() }
+    let header = std.bytes.Bytes.with_capacity(16)
+    header.push_u32_be(n.to_u32())
+    header.push_u32_be((4294967295u64 - n).to_u32())
+    header.push_u64_be(seq)
+    std.os.write_all(fd, header.view_of())?
+    std.os.write_all(fd, buf.view_of())?
+    std.os.write_all(fd, std.crypto.sha256(buf.view_of()))?
+    a.offsets.push(a.end)
+    a.end += n + 48
+    a.scratch = move buf
+}
+
+fn Archive.pump(mut a: Archive, fd: std.os.Fd, mut c: Client, mut codec: Codec, mut doc: std.json.Doc)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let stop = c.filters.next + 64
+    while c.filters.next != 0 && c.filters.next <= a.offsets.len() && c.filters.next < stop
+        && c.output.len() < 524288 && !c.closing && !c.stalled {
+        let pos = a.offsets[c.filters.next - 1]
+        let n = a.load(fd, pos, c.filters.next)?
+        if n == 0 { fail invalid() }
+        let line = a.scratch.view_of()[..n]
+        try { doc.parse_bytes_into(line)? } catch { std.json.Bad { .. } => fail invalid() }
+        let .Some(e) = event(doc.root(), true) else { fail invalid() }
+        if c.filters.matches(e) {
+            codec.ready = false
+            c.publish(mut codec, line)?
+        }
+        c.filters.next += 1
+    }
+    if c.filters.next > a.offsets.len() { c.filters.next = 0 }
+}

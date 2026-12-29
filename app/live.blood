@@ -1,0 +1,97 @@
+namespace sieve
+
+// Use a second instance of the same executable to keep subscriber I/O and
+// durable writes off the relay reader's event loop. Pipe backpressure is bounded.
+priv fn stream_feed(mut socket: http.WsConn, mut child: std.sys.IoChild, legacy: bool, verify: bool, port: u64, limit: u64)
+    -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, Crypto, http.Client }
+    fails { std.sys.IoError, http.WsConnError } {
+    let state = Converter.new("", legacy)
+    let gate = Verifier { port }
+    let count: u64 = 0
+    while limit == 0 || count < limit {
+        let .Some(event) = socket.next_event(std.sys.Clock.now() + 30000000000)? else {
+            std.sys.Stdio.eprintln("bloodstream: relay idle timeout")
+            return 1
+        }
+        match event {
+            .Message(.Binary(bytes)) => {
+                state.out.clear()
+                count += 1
+                try {
+                    state.convert(bytes.view_of())?
+                    if verify { gate.verify(bytes.view_of())? }
+                } catch {
+                    cbor.Error { at, fault } => {
+                        std.sys.Stdio.eprintln("bloodstream: rejected frame $count, verification=$verify, $fault at $at")
+                        return 1
+                    }
+                }
+                if !state.out.is_empty() { child.write_all(state.out.view_of())? }
+            },
+            .Closed(_) | .Message(.Text(_)) => { return 1 },
+            _ => ()
+        }
+    }
+    0
+}
+
+fn serve_feed(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process,
+        std.sys.TlsRoots, http.HostLookup, Crypto } fails { std.sys.IoError } {
+    let command = std.sys.command("/proc/self/exe")
+    command.args.push("fanout")
+    let verify = false
+    let legacy = false
+    let port: u64 = 0
+    let limit: u64 = 0
+    let i: u64 = if !args.is_empty() && args[0] == "serve" { 1 } else { 0 }
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--verify" { verify = true }
+        else if arg == "--legacy" { legacy = true }
+        else if arg == "--compress" {
+            command.args.push("--dictionary")
+            command.args.push("target/v2.zdict")
+        } else if (arg == "--local" || arg == "--count") && i + 1 < args.len() {
+            i += 1
+            let n = std.num.parse_u64(args[i]) ?? return 2
+            if n == 0 { return 2 }
+            if arg == "--local" {
+                if n > 65535 { return 2 }
+                port = n
+            } else { limit = n }
+        } else if (arg == "--port" || arg == "--limit" || arg == "--archive" || arg == "--dictionary") && i + 1 < args.len() {
+            i += 1
+            if args[i].is_empty() { return 2 }
+            command.args.push(arg)
+            command.args.push(args[i].clone())
+        } else {
+            std.sys.Stdio.eprintln("usage: bloodstream [serve] [--port N] [--verify] [--archive FILE] [--compress | --dictionary FILE] [--limit N] [--legacy] [--count N]")
+            return if arg == "--help" { 0 } else { 2 }
+        }
+        i += 1
+    }
+    if !legacy { command.args.push("--v2") }
+    let local = port != 0
+    let url = if local { "ws://127.0.0.1:$port/xrpc/com.atproto.sync.subscribeRepos" }
+        else { "wss://bsky.network/xrpc/com.atproto.sync.subscribeRepos" }
+    let dial = http.WsDialConfig { allow_insecure: local, allow_private_ips: local,
+        client: http.WsClientConfig { max_frame_bytes: 4194304 } }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    })?
+    let status: u8 = try {
+        let socket = http.WsConn.connect(url, [], .None, dial)?
+        defer socket.close(http.WsClose.normal(), 500)
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: local, allow_private_ips: local }) } {
+            stream_feed(mut socket, mut child, legacy, verify, port, limit)?
+        }
+    } catch {
+        http.WsConnError.Protocol(reason) => { std.sys.Stdio.eprintln("bloodstream: $reason"); 1 },
+        http.WsConnError.Transport(reason) => { std.sys.Stdio.eprintln("bloodstream: $reason"); 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bloodstream: I/O failure"); 1 }
+    }
+    let exit = child.close_exit()?
+    if exit is .Code { code: 0 } { return status }
+    1
+}

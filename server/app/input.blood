@@ -1,0 +1,121 @@
+namespace fanout
+
+priv const LINE_LIMIT: u64 = 1024 * 1024
+
+struct Input {
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    shared: Vec<u64> = []
+    individual: Vec<u64> = []
+    doc: std.json.Doc = std.json.Doc.new()
+    dropping: bool = false
+    events: u64 = 0
+    skipped: u64 = 0
+    slow: u64 = 0
+}
+
+priv fn Filters.full_text(f: Filters) -> bool {
+    !f.compressed && f.dids.is_empty() && f.kinds.is_empty() && f.exact.is_empty() && f.prefixes.is_empty()
+}
+
+// Client membership cannot change during a single stdin read. Healthy live
+// subscribers to the full text feed can share one framed batch. Other clients
+// keep their own queues, including anyone still sending a previous batch.
+priv fn Input.group(mut input: Input, clients: Vec<Client>) {
+    input.batch.clear()
+    input.shared.clear()
+    input.individual.clear()
+    for i in 0..clients.len() {
+        if !clients[i].open || clients[i].closing || clients[i].stalled || clients[i].filters.next != 0 { continue }
+        if clients[i].output.is_empty() && clients[i].filters.full_text() {
+            input.shared.push(i)
+        } else { input.individual.push(i) }
+    }
+}
+
+priv fn Input.publish_batch(input: Input, mut clients: Vec<Client>) needs { std.os.Libc } fails { std.os.Errno } {
+    if input.batch.is_empty() { return }
+    // A single read can finish one previous line and add at most 64 KiB
+    // of new lines. Even with frame headers the batch fits an empty queue.
+    let data = input.batch.view_of()
+    if data.len() > QUEUE_LIMIT { fail invalid() }
+    for i in input.shared {
+        let n = try { std.os.send(clients[i].fd, data)? } catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { clients[i].stalled = true }
+                0u64
+            }
+        }
+        if n < data.len() && !clients[i].stalled { clients[i].output.push_bytes(data[n..]) }
+    }
+}
+
+priv fn Input.deliver(mut input: Input, line: [u8], mut clients: Vec<Client>, v2: bool,
+    mut archive: Archive, fd: std.os.Fd, mut codec: Codec) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    try { input.doc.parse_bytes_into(line)? } catch { std.json.Bad { .. } => { return false } }
+    let .Some(e) = event(input.doc.root(), v2) else { return false }
+    if archive.enabled { archive.append(fd, line, input.doc)? }
+    let payload = if archive.enabled { archive.scratch.view_of() } else { line }
+    if !input.shared.is_empty() { append_frame(mut input.batch, 0x81, payload) }
+    codec.ready = false
+    for i in input.individual {
+        if !clients[i].stalled && clients[i].filters.matches(e) {
+            clients[i].publish(mut codec, payload)?
+            if clients[i].stalled { input.slow += 1 }
+        }
+    }
+    true
+}
+
+priv fn Input.end_line(mut input: Input, mut clients: Vec<Client>, v2: bool, mut archive: Archive, fd: std.os.Fd, mut codec: Codec)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let n = input.line.len()
+    if n > 0 && input.line.byte(n - 1) == 13 { n -= 1 }
+    if !input.dropping && n > 0 {
+        let line = std.mem.replace(mut input.line, std.bytes.Bytes.new())
+        if input.deliver(line.view_of()[..n], mut clients, v2, mut archive, fd, mut codec)? {
+            input.events += 1
+        } else if archive.enabled { fail invalid() } else { input.skipped += 1 }
+        input.line = line
+    }
+    input.line.clear()
+    input.dropping = false
+}
+
+// One bounded read per poll turn. Discard overlong lines through their LF.
+fn Input.read(mut input: Input, mut clients: Vec<Client>, v2: bool, mut archive: Archive, fd: std.os.Fd, mut codec: Codec) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let first = archive.end
+    let bytes = [0u8; 65536]
+    let count = try { std.os.Libc.read(0, mut bytes)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR || code == std.os.EAGAIN { return true }
+            fail std.os.Errno { code }
+        }
+    }
+    input.group(clients)
+    if count == 0 {
+        input.end_line(mut clients, v2, mut archive, fd, mut codec)?
+        if archive.end != first { std.os.sync(fd)? }
+        input.publish_batch(mut clients)?
+        return false
+    }
+    let at: u64 = 0
+    let size = count.to_u64()
+    while at < size {
+        let end = std.bytes.find_byte(bytes, at, size, 10)
+        if !input.dropping {
+            if input.line.len() + end - at > LINE_LIMIT {
+                if archive.enabled { fail invalid() }
+                input.skipped += 1
+                input.dropping = true
+            } else { input.line.push_bytes(bytes[at..end]) }
+        }
+        if end < size { input.end_line(mut clients, v2, mut archive, fd, mut codec)? }
+        at = end + 1
+    }
+    // Sync before any shared send. Individual queues flush on a later turn.
+    if archive.end != first { std.os.sync(fd)? }
+    input.publish_batch(mut clients)?
+    true
+}

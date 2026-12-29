@@ -1,0 +1,5 @@
+{
+  "name": "bloodstream-fanout-tests",
+  "private": true,
+  "devDependencies": {"ws": "8.23.4"}
+}

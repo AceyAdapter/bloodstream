@@ -1,0 +1,201 @@
+namespace fanout
+
+priv const TIMEOUT: u64 = 5_000_000_000
+
+@derive(Copy)
+@repr(C)
+struct Watch {
+    fd: i32 = -1
+    events: i16 = std.os.POLLIN
+    revents: i16 = 0
+}
+
+// std.os.PollBatch has 16 slots. Use the same libc ABI with space for
+// one listener, stdin, and up to 4096 client sockets.
+@repr(C)
+struct Batch { items: [Watch; 4098] }
+
+pub extern service Poll {
+    fn lock(fd: i32, op: i32) -> i32 fails { std.os.Errno } = "flock"
+    fn wait(mut fds: Batch, n: std.ffi.CNfds, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+}
+
+linear struct Client {
+    fd: std.os.Fd
+    filters: Filters = Filters {}
+    open: bool = false
+    closing: bool = false
+    stalled: bool = false
+    deadline: u64 = 0
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Client.close(move c: Client) needs { std.os.Libc } {
+    match c {
+        Client { fd, .. } => std.os.close_quiet(move fd)
+    }
+}
+
+fn cleanup(move clients: Vec<Client>) needs { std.os.Libc } {
+    clients.drain_with(|move c| { c.close() })
+}
+
+priv fn Client.step(mut c: Client, flags: i16, now: u64, v2: bool, archive: Archive, codec: Codec) -> bool needs { std.os.Libc } {
+    if c.stalled || (c.deadline != 0 && now >= c.deadline) { return false }
+    if (flags & (std.os.POLLHUP | std.os.POLLERR)) != 0 { return false }
+    if !c.closing && (flags & std.os.POLLIN) != 0 {
+        if !c.receive(v2, archive, codec) { return false }
+    }
+    if !c.output.is_empty() && (flags & std.os.POLLOUT) != 0 {
+        let sent = try { std.os.send(c.fd, c.output.view_of())? } catch {
+            std.os.Errno { code } => { return code == std.os.EAGAIN }
+        }
+        if sent == 0 { return false }
+        c.output.consume(sent)
+        c.deadline = now + TIMEOUT
+    }
+    if c.output.is_empty() {
+        if c.closing { return false }
+        if c.open { c.deadline = 0 }
+    }
+    !c.stalled
+}
+
+priv fn accept_one(listener: std.os.Fd, mut clients: Vec<Client>, capacity: u64, now: u64)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.accept_nonblocking(listener)?
+    if clients.len() >= capacity {
+        defer std.os.close_quiet(move fd)
+        let _ = try {
+            std.os.send(fd, b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+        } catch { std.os.Errno { .. } => 0u64 }
+        return
+    }
+    clients.push(Client { fd, deadline: now + TIMEOUT })
+}
+
+priv fn serve(port: u16, v2: bool, wait: bool, limit: u64, path_log: str, dictionary: str)
+    needs { std.os.Libc, Poll, std.sys.Stdio, std.sys.Clock } fails { std.os.Errno, std.NotFound } {
+    let codec = Codec {}
+    codec.init(dictionary)?
+    let archive = Archive { enabled: !path_log.is_empty() }
+    let fd = archive.open(path_log)?
+    defer std.os.close_quiet(move fd)
+    let listener = std.os.tcp_listen(0x7f000001, port, 1024)?
+    defer std.os.close_quiet(move listener)
+    std.os.set_nonblocking(listener)?
+    let actual = std.os.port_of(listener)?
+    let path = if v2 { XRPC } else { "/subscribe" }
+    std.sys.Stdio.eprintln("ws://127.0.0.1:$actual$path")
+    let clients: Vec<Client> = []
+    defer cleanup(move clients)
+    let batch = Batch { items: [Watch {}; 4098] }
+    let input = Input {}
+    let started = !wait
+    let eof = false
+    let drain_until: u64 = 0
+    loop {
+        let before = std.sys.Clock.now()
+        if eof && (clients.is_empty() || before >= drain_until) { break }
+        batch.items[0] = Watch { fd: if eof { -1 } else { listener.borrow().raw_fd() } }
+        batch.items[1] = Watch { fd: if started && !eof { 0 } else { -1 } }
+        let pending = false
+        for i in 0..clients.len() {
+            if clients[i].open && clients[i].filters.next != 0 && !clients[i].closing {
+                archive.pump(fd, mut clients[i], mut codec, mut input.doc)?
+                if clients[i].filters.next != 0 && clients[i].output.len() < 524288 { pending = true }
+            }
+            if eof && clients[i].filters.next == 0 && !clients[i].closing { clients[i].finish(1000) }
+            let events: i16 = if clients[i].closing { 0 } else { std.os.POLLIN }
+            if !clients[i].output.is_empty() {
+                events |= std.os.POLLOUT
+                if clients[i].deadline == 0 { clients[i].deadline = before + TIMEOUT }
+            }
+            batch.items[i + 2] = Watch { fd: clients[i].fd.borrow().raw_fd(), events }
+        }
+        try {
+            let _ = Poll.wait(mut batch, std.ffi.CNfds.from_u64(clients.len() + 2), if pending { 0 } else { 250 })?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            }
+        }
+        let now = std.sys.Clock.now()
+        // Reverse iteration keeps the remaining poll indices stable after removal.
+        let i = clients.len()
+        while i > 0 {
+            i -= 1
+            if !clients[i].step(batch.items[i + 2].revents, now, v2, archive, codec) {
+                let removed = clients.swap_remove(i)?
+                removed.close()
+            } else if clients[i].open && !clients[i].closing {
+                started = true
+            }
+        }
+        if (batch.items[0].revents & std.os.POLLIN) != 0 {
+            try { accept_one(listener, mut clients, limit, now)? } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EAGAIN && code != std.os.ECONNABORTED { fail std.os.Errno { code } }
+                }
+            }
+        }
+        if batch.items[1].revents != 0 && !input.read(mut clients, v2, mut archive, fd, mut codec)? {
+            eof = true
+            drain_until = now + TIMEOUT
+            for j in 0..clients.len() {
+                if !clients[j].open && !clients[j].closing { clients[j].stalled = true }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("events=${input.events} skipped=${input.skipped} slow=${input.slow}")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Poll } { run(std.os.args()) }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.os.Libc, Poll, std.sys.Stdio, std.sys.Clock } {
+        let port: u64 = 6008
+        let v2 = false
+        let wait = false
+        let limit: u64 = 4096
+        let archive = ""
+        let dictionary = ""
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--v2" { v2 = true }
+            else if args[i] == "--wait" { wait = true }
+            else if args[i] == "--archive" && i + 1 < args.len() && !args[i + 1].is_empty() { i += 1; archive = args[i] }
+            else if args[i] == "--dictionary" && i + 1 < args.len() && !args[i + 1].is_empty() { i += 1; dictionary = args[i] }
+            else if args[i] == "--limit" && i + 1 < args.len() {
+                i += 1
+                limit = std.num.parse_u64(args[i]) ?? 0
+                if limit == 0 || limit > 4096 { break }
+            }
+            else if args[i] == "--port" && i + 1 < args.len() {
+                i += 1
+                port = try { std.num.parse_u64(args[i])? } catch {
+                    std.Malformed { .. } => 65536u64,
+                    std.Overflow { .. } => 65536u64
+                }
+                if port > 65535 { break }
+            } else { break }
+            i += 1
+        }
+        if i != args.len() || (!v2 && (!archive.is_empty() || !dictionary.is_empty())) {
+            std.sys.Stdio.eprintln("usage: fanout [--v2 [--archive FILE] [--dictionary FILE]] [--port 0..65535] [--limit 1..4096] [--wait]")
+            return 2
+        }
+        try {
+            serve(port.to_u16(), v2, wait, limit, archive, dictionary)?
+            0
+        } catch {
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("fanout: errno $code")
+                1
+            },
+            std.NotFound {} => 1
+        }
+}

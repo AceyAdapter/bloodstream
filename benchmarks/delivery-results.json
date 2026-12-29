@@ -1,0 +1,52 @@
+{
+  "events": 18909,
+  "input_sha256": "9617d2c3cdc6597cc76bf088d8dd32570227ccbfa5eb1c60046560836b294c8a",
+  "subscriptions": [
+    {
+      "query": "",
+      "messages": 18909
+    },
+    {
+      "query": "?collections=app.bsky.feed.post&kinds=commit",
+      "messages": 1933
+    },
+    {
+      "query": "?collections=app.bsky.graph.*",
+      "messages": 2369
+    },
+    {
+      "query": "?kinds=account&kinds=identity",
+      "messages": 92
+    }
+  ],
+  "results": [
+    {
+      "clients": 1,
+      "deliveries": 18909,
+      "ordered_hashes_matched": true,
+      "samples_ns": [
+        93137523,
+        84839126,
+        87214629,
+        87166738,
+        84539121
+      ],
+      "median_ns": 87166738,
+      "deliveries_per_second": 216929
+    },
+    {
+      "clients": 8,
+      "deliveries": 46606,
+      "ordered_hashes_matched": true,
+      "samples_ns": [
+        110486215,
+        110723804,
+        117596300,
+        124916881,
+        114004032
+      ],
+      "median_ns": 114004032,
+      "deliveries_per_second": 408810
+    }
+  ]
+}
